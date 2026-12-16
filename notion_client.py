@@ -475,6 +475,20 @@ def update_database(database_id: str, properties: dict) -> None:
     logger.info(f"Updated database {database_id}")
 
 
+def get_database_property_types(database_id: str) -> Dict[str, str]:
+    """
+    Return {property name: Notion property type} for a database,
+    e.g. {"Topic Tags": "rich_text", "Category": "select"}.
+
+    Raises:
+        Exception: If the Notion API returns an error.
+    """
+    client = _get_client()
+    response = client.get(f"/databases/{database_id}")
+    data = _handle_response(response)
+    return {name: prop.get("type", "") for name, prop in data.get("properties", {}).items()}
+
+
 def parse_page_properties(page: dict) -> dict:
     """
     Convert a Notion page object into a simple flat Python dict.
