@@ -16,10 +16,18 @@ Usage (inside the pipeline container, with the scheduler stopped):
           logs/topic_tag_mapping.json   old tag -> approved tags
           logs/topic_tag_mapping.csv    the same, with usage counts, to review
 
+    python migrate_topic_tags.py retag
+        Re-tags every page from its content (title, one-line summary, why
+        it matters, key entities) with the model, choosing 1-5 approved
+        tags. Changes nothing in Notion. Writes logs/topic_tags_retag.json
+        and resumes from it if interrupted. Old tags often carried no
+        topic (Robotics, Physical AI, Funding...), so mapping them alone
+        left 29% of pages untagged and regions sparse.
+
     python migrate_topic_tags.py apply --confirm
         Deletes the old Topic Tags property, creates it again with only
-        the approved tags, then writes each page's mapped tags from the
-        backup. Safe to re-run: pages already written are skipped
+        the approved tags, then writes each page's tags: the re-tagged ones
+        where available, else the mapped old tags from the backup. Safe to re-run: pages already written are skipped
         (logs/topic_tags_progress.txt).
 """
 
@@ -27,8 +35,10 @@ import csv
 import json
 import os
 import sys
+import threading
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List
 
 import httpx
@@ -52,7 +62,10 @@ BACKUP_FILE = os.path.join(OUT_DIR, "topic_tags_backup.json")
 MAPPING_FILE = os.path.join(OUT_DIR, "topic_tag_mapping.json")
 MAPPING_CSV = os.path.join(OUT_DIR, "topic_tag_mapping.csv")
 PROGRESS_FILE = os.path.join(OUT_DIR, "topic_tags_progress.txt")
+RETAG_FILE = os.path.join(OUT_DIR, "topic_tags_retag.json")
 MODEL_BATCH_SIZE = 100
+RETAG_BATCH_SIZE = 25
+RETAG_WORKERS = 4
 
 
 def _map_with_model(tags: List[str]) -> Dict[str, List[str]]:
@@ -165,6 +178,117 @@ def plan() -> None:
     print("Nothing in Notion was changed.")
 
 
+def _clip(value, limit: int) -> str:
+    if isinstance(value, list):
+        value = ", ".join(str(v) for v in value)
+    return " ".join(str(value or "").split())[:limit]
+
+
+def _retag_batch(batch: List[dict]) -> Dict[str, List[str]]:
+    """Tag one batch of pages. Results are matched by article number."""
+    from openai_client import client
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "articles": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "article_number": {"type": "integer"},
+                        "tags": {"type": "array", "items": {"type": "string", "enum": TOPIC_TAGS}},
+                    },
+                    "required": ["article_number", "tags"],
+                    "additionalProperties": False,
+                },
+            }
+        },
+        "required": ["articles"],
+        "additionalProperties": False,
+    }
+    system = (
+        "You tag articles in a Physical AI / robotics intelligence knowledge base. For each article "
+        "choose 1 to 5 tags from the approved list, most relevant first. Include a region tag whenever "
+        "the article is clearly about a specific country or region. Use only approved tags.\n\n"
+        "Approved tags: " + "; ".join(TOPIC_TAGS)
+    )
+    lines = []
+    for n, page in enumerate(batch, 1):
+        lines.append(
+            f"Article {n}:\nTitle: {_clip(page.get('Title'), 200)}\n"
+            f"Summary: {_clip(page.get('One-Line Summary'), 300)}\n"
+            f"Why it matters: {_clip(page.get('Why It Matters'), 300)}\n"
+            f"Entities: {_clip(page.get('Key Entities'), 200)}\n"
+            f"Source: {_clip(page.get('Source Name'), 80)}"
+        )
+    for attempt in range(1, 4):
+        try:
+            response = client.chat.completions.create(
+                model="gpt-4o-mini",
+                messages=[{"role": "system", "content": system}, {"role": "user", "content": "\n---\n".join(lines)}],
+                response_format={"type": "json_schema", "json_schema": {"name": "article_tags", "strict": True, "schema": schema}},
+                temperature=0,
+                max_tokens=4000,
+            )
+            items = json.loads(response.choices[0].message.content or "{}").get("articles", [])
+            break
+        except Exception as e:
+            if attempt == 3:
+                logger.error(f"Retag batch failed after 3 attempts: {e}")
+                return {}
+            time.sleep(5 * attempt)
+    by_number = {}
+    for item in items:
+        num = item.get("article_number")
+        if isinstance(num, int) and 1 <= num <= len(batch) and num not in by_number:
+            by_number[num] = clean_topic_tags(item.get("tags", []))
+    return {batch[n - 1]["id"]: tags for n, tags in by_number.items() if tags}
+
+
+def retag() -> None:
+    os.makedirs(OUT_DIR, exist_ok=True)
+    pages = [parse_page_properties(p) for p in query_database(get_database_id("main_kb"))]
+    results: Dict[str, List[str]] = {}
+    if os.path.exists(RETAG_FILE):
+        with open(RETAG_FILE) as f:
+            results = json.load(f)
+    todo = [p for p in pages if p["id"] not in results]
+    batches = [todo[i:i + RETAG_BATCH_SIZE] for i in range(0, len(todo), RETAG_BATCH_SIZE)]
+    logger.info(f"Re-tagging {len(todo)} pages in {len(batches)} batches ({len(results)} already done)")
+
+    lock = threading.Lock()
+    finished = [0]
+
+    def run(batch):
+        tagged = _retag_batch(batch)
+        with lock:
+            results.update(tagged)
+            finished[0] += 1
+            if finished[0] % 20 == 0 or finished[0] == len(batches):
+                with open(RETAG_FILE, "w") as f:
+                    json.dump(results, f, ensure_ascii=False)
+                logger.info(f"Batches done: {finished[0]}/{len(batches)}")
+
+    with ThreadPoolExecutor(max_workers=RETAG_WORKERS) as pool:
+        list(pool.map(run, batches))
+    with open(RETAG_FILE, "w") as f:
+        json.dump(results, f, ensure_ascii=False)
+
+    counts: Counter = Counter(t for tags in results.values() for t in tags)
+    missing = [p for p in pages if not results.get(p["id"])]
+    print(f"\nPages: {len(pages)}   re-tagged: {len(pages) - len(missing)}   without tags: {len(missing)}")
+    if missing:
+        print("Pages without tags keep their mapped old tags on apply (or stay empty). Re-run 'retag' to retry them.")
+    print("\nApproved tags by number of articles:")
+    for tag in TOPIC_TAGS:
+        print(f"{counts.get(tag, 0):>6}  {tag}")
+    print("\nSample of 15 re-tagged articles:")
+    for page in pages[:: max(1, len(pages) // 15)][:15]:
+        print(f"  {_clip(page.get('Title'), 70)}\n      -> {', '.join(results.get(page['id'], [])) or '(none)'}")
+    print(f"\nSaved: {RETAG_FILE}. Nothing in Notion was changed.")
+
+
 def _dropped():
     from topic_tags import DROPPED_TAGS
     return DROPPED_TAGS
@@ -212,7 +336,17 @@ def apply() -> None:
         logger.info(f"Creating '{PROPERTY}' with {len(TOPIC_TAGS)} approved options")
         _with_retry(update_database, db, {PROPERTY: {"multi_select": {"options": [{"name": t} for t in TOPIC_TAGS]}}})
 
-    todo = [(pid, _new_tags_for(tags, mapping)) for pid, tags in backup.items() if pid not in done]
+    retagged: Dict[str, List[str]] = {}
+    if os.path.exists(RETAG_FILE):
+        with open(RETAG_FILE) as f:
+            retagged = json.load(f)
+    logger.info(f"Using re-tagged tags for {sum(1 for p in backup if retagged.get(p))} pages, mapped old tags for the rest")
+
+    todo = [
+        (pid, clean_topic_tags(retagged.get(pid) or []) or _new_tags_for(tags, mapping))
+        for pid, tags in backup.items()
+        if pid not in done
+    ]
     todo = [(pid, tags) for pid, tags in todo if tags]
     logger.info(f"Writing tags to {len(todo)} pages ({len(done)} already done)")
 
@@ -237,6 +371,8 @@ if __name__ == "__main__":
     command = sys.argv[1] if len(sys.argv) > 1 else ""
     if command == "plan":
         plan()
+    elif command == "retag":
+        retag()
     elif command == "apply" and "--confirm" in sys.argv:
         apply()
     elif command == "apply":
