@@ -682,7 +682,12 @@ def log_pipeline_run(
         if error_msg:
             rich_text_fields["Errors"] = str(error_msg)[:500]
 
-        status = "Success" if cycle_summary.get("success") else "Failed"
+        status = {"success": "Success", "partial": "Partial", "failed": "Failed"}.get(
+            cycle_summary.get("status") or ("success" if cycle_summary.get("success") else "failed"), "Failed"
+        )
+        problems = cycle_summary.get("problems") or []
+        if problems and not error_msg:
+            rich_text_fields["Errors"] = f"{len(problems)} errors: " + "; ".join(str(p)[:150] for p in problems[:3])
 
     else:
         number_fields.update({
@@ -702,7 +707,10 @@ def log_pipeline_run(
             error_str = "; ".join(str(e)[:200] for e in errors_list)[:500]
             rich_text_fields["Errors"] = error_str
 
-        status = "Success" if cycle_summary.get("brief_generated") else "Failed"
+        if not cycle_summary.get("brief_generated"):
+            status = "Failed"
+        else:
+            status = "Partial" if errors_list else "Success"
 
     select_fields = {"Run Type": run_type, "Status": status}
     date_fields = {"Run Date": run_date}

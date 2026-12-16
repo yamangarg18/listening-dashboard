@@ -22,6 +22,8 @@ COPY extract.py .
 COPY health.py .
 COPY topic_tags.py .
 COPY migrate_topic_tags.py .
+COPY run_health.py .
+COPY signal_examples.json .
 
 RUN mkdir -p /app/logs
 

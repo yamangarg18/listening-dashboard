@@ -40,6 +40,35 @@ Listening Pipeline — Automated Alert
 """
 
 
+def send_plain_email(subject: str, body: str) -> bool:
+    """
+    Send a plain-text email to ESCALATION_TO_EMAIL. Never raises:
+    email failures are logged and returned as False.
+    """
+    if not all([SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, ESCALATION_TO_EMAIL]):
+        logger.warning(
+            "SMTP not fully configured — skipping email. "
+            "Set SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, ESCALATION_TO_EMAIL in .env"
+        )
+        return False
+
+    msg = MIMEMultipart()
+    msg["From"] = str(SMTP_USER)
+    msg["To"] = str(ESCALATION_TO_EMAIL)
+    msg["Subject"] = subject
+    msg.attach(MIMEText(body, "plain", "utf-8"))
+
+    try:
+        with smtplib.SMTP(str(SMTP_HOST), int(SMTP_PORT), timeout=30) as server:  # type: ignore[arg-type]
+            server.starttls()
+            server.login(str(SMTP_USER), str(SMTP_PASSWORD))
+            server.send_message(msg)
+        return True
+    except Exception as e:
+        logger.error(f"Failed to send email '{subject[:60]}': {e}")
+        return False
+
+
 def send_escalation_email(entry: dict) -> bool:
     """
     Send an email alert for a high-signal entry.
@@ -61,34 +90,11 @@ def send_escalation_email(entry: dict) -> bool:
         Does NOT raise exceptions — failures are logged and returned
         as False. Email failures should never crash the pipeline.
     """
-    if not all([SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, ESCALATION_TO_EMAIL]):
-        logger.warning(
-            "SMTP not fully configured — skipping escalation email. "
-            "Set SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, ESCALATION_TO_EMAIL in .env"
-        )
-        return False
-
-    smtp_port = int(SMTP_PORT)  # type: ignore[arg-type]
-
     subject = f"🔴 HIGH SIGNAL: {entry.get('title', 'Unknown')[:80]}"
-    body = _build_email_body(entry, TOPIC)
-
-    msg = MIMEMultipart()
-    msg["From"] = str(SMTP_USER)
-    msg["To"] = str(ESCALATION_TO_EMAIL)
-    msg["Subject"] = subject
-    msg.attach(MIMEText(body, "plain", "utf-8"))
-
-    try:
-        with smtplib.SMTP(str(SMTP_HOST), smtp_port, timeout=30) as server:
-            server.starttls()
-            server.login(str(SMTP_USER), str(SMTP_PASSWORD))
-            server.send_message(msg)
+    if send_plain_email(subject, _build_email_body(entry, TOPIC)):
         logger.info(f"Escalation email sent: {entry.get('title', 'Unknown')[:50]}")
         return True
-    except Exception as e:
-        logger.error(f"Failed to send escalation email '{entry.get('title', 'Unknown')[:50]}': {e}")
-        return False
+    return False
 
 
 def check_and_escalate(entries_with_analyses: list) -> int:
