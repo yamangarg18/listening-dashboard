@@ -115,9 +115,12 @@ For each article, you must determine:
    Allowed topic tags: {allowed_tags}
 8. Framework mapping (which strategic frameworks this is relevant to, from: Four Schools, GTM, Tech Stack, Taxonomy, Policy, Academic, Industry Vertical)
 9. Half-life class (how quickly this information decays: Policy, Research, Funding, Partnership, Discourse)
+10. Article type: news (reports a specific new event), commentary (opinion, analysis, explainer), roundup (newsletter, weekly digest, list of several events), report (market or industry report, forecast, survey), research (paper or preprint), event (conference, expo, workshop), directory (tracker, database, index or listing page), or other
+11. High criterion: which High-signal rule the article meets (funding_50m_plus, government_action, major_entrant, breakthrough, strategic_priority), or none
 
 Be precise. Be concise. Do not invent information not present in the article excerpt.
 Signal Level guidelines. High is rare: aim for no more than about 1 in 10 articles. When unsure between High and Medium, choose Medium.
+- High requires article type "news" (or "research" with criterion "breakthrough") and a high criterion other than "none". The pipeline downgrades any other High to Medium automatically.
 - High: only when the article reports something new (published within the last 7 days) and at least one of these applies:
   - A funding round or acquisition of $50M or more in Physical AI or robotics
   - A new or materially changed regulation, export control or government programme, actually announced or enacted by a government (not commentary about one)
@@ -131,6 +134,30 @@ Signal Level guidelines. High is rare: aim for no more than about 1 in 10 articl
 Recency matters. When two articles have similar strategic importance, the more recent one should receive the higher signal level.""".replace(
     "{max_tags}", str(MAX_TAGS_PER_ARTICLE)
 ).replace("{allowed_tags}", "; ".join(TOPIC_TAGS))
+
+
+ARTICLE_TYPES = ["news", "commentary", "roundup", "report", "research", "event", "directory", "other"]
+HIGH_CRITERIA = ["funding_50m_plus", "government_action", "major_entrant", "breakthrough", "strategic_priority", "none"]
+
+
+def enforce_signal_rules(analysis: Dict) -> Dict:
+    """
+    Downgrade High to Medium unless the article is news (or research with a
+    breakthrough) and names a High criterion. The model was told this rule
+    but applied it loosely: roundups, trackers, commentary and sub-$50M
+    rounds were still rated High. Sets "signal_downgraded" when it acts.
+    """
+    if analysis.get("signal_level") != "High":
+        return analysis
+    article_type = analysis.get("article_type")
+    criterion = analysis.get("high_criterion", "none")
+    eligible = criterion != "none" and (
+        article_type == "news" or (article_type == "research" and criterion == "breakthrough")
+    )
+    if not eligible:
+        analysis["signal_level"] = "Medium"
+        analysis["signal_downgraded"] = f"High -> Medium ({article_type}, criterion {criterion})"
+    return analysis
 
 
 RESPONSE_SCHEMA = {
@@ -151,9 +178,11 @@ RESPONSE_SCHEMA = {
                     "key_entities": {"type": "array", "items": {"type": "string"}},
                     "topic_tags": {"type": "array", "items": {"type": "string", "enum": TOPIC_TAGS}},
                     "framework_mapping": {"type": "array", "items": {"type": "string"}},
-                    "half_life_class": {"type": "string", "enum": ["Policy", "Research", "Funding", "Partnership", "Discourse"]}
+                    "half_life_class": {"type": "string", "enum": ["Policy", "Research", "Funding", "Partnership", "Discourse"]},
+                    "article_type": {"type": "string", "enum": ARTICLE_TYPES},
+                    "high_criterion": {"type": "string", "enum": HIGH_CRITERIA}
                 },
-                "required": ["article_number", "title", "one_line_summary", "why_it_matters", "signal_level", "confidence_score", "category", "key_entities", "topic_tags", "framework_mapping", "half_life_class"],
+                "required": ["article_number", "title", "one_line_summary", "why_it_matters", "signal_level", "confidence_score", "category", "key_entities", "topic_tags", "framework_mapping", "half_life_class", "article_type", "high_criterion"],
                 "additionalProperties": False
             }
         }
@@ -297,7 +326,7 @@ def _align_by_article_number(results: List[Dict], expected: int) -> List[Optiona
             continue
         seen.add(num)
         analysis = {k: v for k, v in item.items() if k != "article_number"}
-        aligned[num - 1] = analysis
+        aligned[num - 1] = enforce_signal_rules(analysis)
 
     missing = expected - sum(1 for a in aligned if a is not None)
     if missing:

@@ -14,6 +14,7 @@ from collections import Counter
 from config import TOPIC, get_database_id
 from notion_client import parse_page_properties, query_database
 from openai_client import analyze_articles_batched
+from parallel_client import clean_title
 
 
 def main(n: int) -> None:
@@ -40,10 +41,14 @@ def main(n: int) -> None:
     for level in ("High", "Medium", "Low"):
         print(f"  {level:<7} stored: {old.get(level, 0):>4} ({old.get(level, 0) / max(total, 1):.0%})   "
               f"new prompt: {new.get(level, 0):>4} ({new.get(level, 0) / max(total, 1):.0%})")
-    print("\nStill High with the new prompt:")
+    downgraded = [(p, a) for p, a in pairs if a.get("signal_downgraded")]
+    print(f"\nDowngraded from High by the code check: {len(downgraded)}")
+    for p, a in downgraded:
+        print(f"  - {clean_title(p.get('Title'))[:90]}  [{a.get('article_type')}, {a.get('high_criterion')}]")
+    print("\nStill High:")
     for p, a in pairs:
         if a.get("signal_level") == "High":
-            print(f"  - {p.get('Title', '')[:100]}")
+            print(f"  - {clean_title(p.get('Title'))[:90]}  [{a.get('article_type')}, {a.get('high_criterion')}]")
     print("\nNothing in Notion was changed.")
 
 

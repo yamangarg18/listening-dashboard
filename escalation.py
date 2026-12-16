@@ -90,7 +90,8 @@ def send_escalation_email(entry: dict) -> bool:
         Does NOT raise exceptions — failures are logged and returned
         as False. Email failures should never crash the pipeline.
     """
-    subject = f"🔴 HIGH SIGNAL: {entry.get('title', 'Unknown')[:80]}"
+    title = " ".join(str(entry.get("title") or "Unknown").split())
+    subject = f"🔴 HIGH SIGNAL: {title[:80]}"
     if send_plain_email(subject, _build_email_body(entry, TOPIC)):
         logger.info(f"Escalation email sent: {entry.get('title', 'Unknown')[:50]}")
         return True

@@ -159,12 +159,22 @@ def search(
     search_id = result.get("search_id", "unknown")
 
     for r in results:
+        r["title"] = clean_title(r.get("title"))
         r["excerpt_text"] = "\n\n".join(r.get("excerpts", []))
         if "publish_date" not in r:
             r["publish_date"] = None
 
     logger.info(f"Parallel search {search_id}: {len(results)} results")
     return results
+
+
+def clean_title(title: str) -> str:
+    """
+    Collapse line breaks, tabs and repeated spaces in a scraped title.
+    Some sites wrap headlines in blank lines and indentation, which
+    otherwise ends up in Notion titles and alert subjects.
+    """
+    return " ".join(str(title or "").split())
 
 
 def _normalize_url(url: str) -> str:

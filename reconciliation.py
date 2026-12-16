@@ -20,7 +20,7 @@ from notion_client import (
 )
 from config import get_database_id, TOPIC
 from openai_client import analyze_articles_batched
-from parallel_client import _normalize_url
+from parallel_client import _normalize_url, clean_title
 from escalation import check_and_escalate
 from topic_tags import clean_topic_tags
 from logger import setup_logger
@@ -280,7 +280,7 @@ def run_reconciliation() -> dict:
                 # --- Create new entry in Main KB ---
                 discovered = entry.get("Discovered Date") or datetime.now(IST).isoformat()
                 props = build_page_properties(
-                    title=entry.get("Title") or analysis.get("title", "Untitled"),
+                    title=clean_title(entry.get("Title") or analysis.get("title")) or "Untitled",
                     url=url or None,
                     rich_text_fields={
                         "Source Name": entry.get("Source Name", ""),
@@ -332,6 +332,7 @@ def run_reconciliation() -> dict:
     for queue_entry, analysis in paired:
         if queue_entry.get("id") in successfully_processed_ids and analysis is not None:
             merged = {**analysis}
+            merged["title"] = clean_title(queue_entry.get("Title") or analysis.get("title"))
             merged["url"] = queue_entry.get("URL", "")
             merged["source_name"] = queue_entry.get("Source Name", "")
             merged["publish_date"] = queue_entry.get("Published Date")
