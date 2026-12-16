@@ -33,6 +33,36 @@ def _sanitize_multi_select(values: List[str]) -> List[str]:
     return [v.replace(",", "") for v in values]
 
 
+def _entities_to_text(entities: List[str]) -> str:
+    """
+    Format entity names for the Key Entities text property.
+
+    Key Entities was a multi-select, but every new name became a permanent
+    select option and the database schema hit Notion's size limit, so it is
+    now a text property. Names are joined with "," to match how Notion
+    converted the existing multi-select values. Commas are stripped from each
+    name first (see _sanitize_multi_select) so the list splits cleanly.
+    Duplicates are dropped case-insensitively, keeping the first spelling.
+    """
+    seen = set()
+    names = []
+    for name in _sanitize_multi_select(entities):
+        name = name.strip()
+        if name and name.lower() not in seen:
+            seen.add(name.lower())
+            names.append(name)
+    return ",".join(names)
+
+
+def _entities_from_property(value) -> List[str]:
+    """Read Key Entities back as a list, whether stored as text or as tags."""
+    if isinstance(value, list):
+        return [str(v) for v in value]
+    if not value:
+        return []
+    return [part.strip() for part in str(value).split(",") if part.strip()]
+
+
 def _infer_source_type(source_name: str) -> str:
     """
     Infer source type from domain name.
@@ -209,9 +239,12 @@ def run_reconciliation() -> dict:
                         "rich_text": [{"type": "text", "text": {"content": updated_log}}]
                     }
 
-                merged_entities = list(set(existing_entry.get("Key Entities", []) + _sanitize_multi_select(analysis.get("key_entities", []))))
+                merged_entities = _entities_to_text(
+                    _entities_from_property(existing_entry.get("Key Entities"))
+                    + analysis.get("key_entities", [])
+                )
                 merged_tags = list(set(existing_entry.get("Topic Tags", []) + _sanitize_multi_select(analysis.get("topic_tags", []))))
-                update_props["Key Entities"] = {"multi_select": [{"name": e} for e in merged_entities]}
+                update_props["Key Entities"] = {"rich_text": _format_rich_text(merged_entities)}
                 update_props["Topic Tags"] = {"multi_select": [{"name": t} for t in merged_tags]}
 
                 update_page(existing_id, update_props)
@@ -230,6 +263,7 @@ def run_reconciliation() -> dict:
                         "Raw Summary": entry.get("Raw Summary", ""),
                         "One-Line Summary": analysis.get("one_line_summary", ""),
                         "Why It Matters": analysis.get("why_it_matters", ""),
+                        "Key Entities": _entities_to_text(analysis.get("key_entities", [])),
                     },
                     select_fields={
                         "Source Type": _infer_source_type(entry.get("Source Name", "")),
@@ -242,7 +276,6 @@ def run_reconciliation() -> dict:
                         "Dedup Status": "New",
                     },
                     multi_select_fields={
-                        "Key Entities": _sanitize_multi_select(analysis.get("key_entities", [])),
                         "Topic Tags": _sanitize_multi_select(analysis.get("topic_tags", [])),
                         "Framework Mapping": _sanitize_multi_select(analysis.get("framework_mapping", [])),
                     },
