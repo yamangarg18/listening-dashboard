@@ -22,6 +22,7 @@ from config import get_database_id, TOPIC
 from openai_client import analyze_articles_batched
 from parallel_client import _normalize_url
 from escalation import check_and_escalate
+from topic_tags import clean_topic_tags
 from logger import setup_logger
 
 logger = setup_logger("reconciliation")
@@ -34,13 +35,15 @@ def _sanitize_multi_select(values: List[str]) -> List[str]:
     return [v.replace(",", "") for v in values]
 
 
-# Key Entities and Topic Tags hold open-ended lists of names. As Notion
-# multi-selects, every new name became a permanent select option, and the
-# Main KB schema hit Notion's size limit ("database schema has exceeded the
-# maximum size"), after which any page adding a new option was rejected.
-# Both are being moved to Text properties in Notion. The pipeline reads each
-# property's current type at the start of a run and writes to match, so
-# either property can be converted in Notion before or after this code ships.
+# Key Entities and Topic Tags were open-ended Notion multi-selects. Every new
+# name became a permanent select option until the Main KB schema hit Notion's
+# size limit ("database schema has exceeded the maximum size"), after which
+# any page adding a new option was rejected.
+# - Key Entities is now a Text property (comma-separated names).
+# - Topic Tags stays a multi-select but only takes tags from the fixed list
+#   in topic_tags.py, so it never gains new options.
+# The pipeline reads each property's type at the start of a run and writes
+# to match.
 LIST_TEXT_PROPERTIES = ("Key Entities", "Topic Tags")
 
 
@@ -74,8 +77,11 @@ def _names_from_property(value) -> List[str]:
     return [part.strip() for part in str(value).split(",") if part.strip()]
 
 
-def _list_property_value(names: List[str], prop_type: str) -> dict:
+def _list_property_value(names: List[str], prop_type: str, prop_name: str = "") -> dict:
     """Build the Notion value for a list of names in a text or multi-select property."""
+    if prop_name == "Topic Tags":
+        # Only approved tags, so the multi-select never gains new options.
+        names = clean_topic_tags(names)
     if prop_type == "multi_select":
         return {"multi_select": [{"name": n} for n in _dedupe_names(names)]}
     return {"rich_text": _format_rich_text(_names_to_text(names))}
@@ -263,7 +269,7 @@ def run_reconciliation() -> dict:
 
                 for prop_name, analysis_key in (("Key Entities", "key_entities"), ("Topic Tags", "topic_tags")):
                     merged = _names_from_property(existing_entry.get(prop_name)) + analysis.get(analysis_key, [])
-                    update_props[prop_name] = _list_property_value(merged, list_types[prop_name])
+                    update_props[prop_name] = _list_property_value(merged, list_types[prop_name], prop_name)
 
                 update_page(existing_id, update_props)
                 time.sleep(0.35)
@@ -310,7 +316,7 @@ def run_reconciliation() -> dict:
                     },
                 )
                 props["Key Entities"] = _list_property_value(analysis.get("key_entities", []), list_types["Key Entities"])
-                props["Topic Tags"] = _list_property_value(analysis.get("topic_tags", []), list_types["Topic Tags"])
+                props["Topic Tags"] = _list_property_value(analysis.get("topic_tags", []), list_types["Topic Tags"], "Topic Tags")
                 create_page(main_kb_id, props)
                 time.sleep(0.35)
                 new_entries += 1

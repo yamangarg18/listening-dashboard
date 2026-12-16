@@ -14,6 +14,7 @@ from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_excep
 
 from config import TOPIC
 from logger import setup_logger
+from topic_tags import TOPIC_TAGS, MAX_TAGS_PER_ARTICLE
 
 logger = setup_logger("openai_client")
 
@@ -110,7 +111,8 @@ For each article, you must determine:
 4. Confidence score (0.0 to 1.0)
 5. Category (one of: Competitor Move, Policy Change, Research, Funding, Partnership, Discourse, Other)
 6. Key entities (companies, people, technologies, countries mentioned)
-7. Topic tags (sub-topics this article relates to)
+7. Topic tags: 1 to {max_tags} tags from the allowed list below, most relevant first. Use only these exact tags; include a region tag when the article is clearly about one region.
+   Allowed topic tags: {allowed_tags}
 8. Framework mapping (which strategic frameworks this is relevant to, from: Four Schools, GTM, Tech Stack, Taxonomy, Policy, Academic, Industry Vertical)
 9. Half-life class (how quickly this information decays: Policy, Research, Funding, Partnership, Discourse)
 
@@ -120,7 +122,9 @@ Signal Level guidelines:
 - Medium: Noteworthy development that adds to the knowledge base but doesn't require immediate action
 - Low: Tangentially relevant, minor update, or low-impact discourse
 
-Recency matters. Recent developments (published within the last 7 days) are inherently more actionable than older content. When two articles have similar strategic importance, the more recent one should receive a higher signal level. Articles older than 14 days should rarely receive "High" unless they represent a major, ongoing development."""
+Recency matters. Recent developments (published within the last 7 days) are inherently more actionable than older content. When two articles have similar strategic importance, the more recent one should receive a higher signal level. Articles older than 14 days should rarely receive "High" unless they represent a major, ongoing development.""".replace(
+    "{max_tags}", str(MAX_TAGS_PER_ARTICLE)
+).replace("{allowed_tags}", "; ".join(TOPIC_TAGS))
 
 
 RESPONSE_SCHEMA = {
@@ -139,7 +143,7 @@ RESPONSE_SCHEMA = {
                     "confidence_score": {"type": "number"},
                     "category": {"type": "string", "enum": ["Competitor Move", "Policy Change", "Research", "Funding", "Partnership", "Discourse", "Other"]},
                     "key_entities": {"type": "array", "items": {"type": "string"}},
-                    "topic_tags": {"type": "array", "items": {"type": "string"}},
+                    "topic_tags": {"type": "array", "items": {"type": "string", "enum": TOPIC_TAGS}},
                     "framework_mapping": {"type": "array", "items": {"type": "string"}},
                     "half_life_class": {"type": "string", "enum": ["Policy", "Research", "Funding", "Partnership", "Discourse"]}
                 },

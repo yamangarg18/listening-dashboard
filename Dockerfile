@@ -20,6 +20,8 @@ COPY dedup.py .
 COPY scheduler.py .
 COPY extract.py .
 COPY health.py .
+COPY topic_tags.py .
+COPY migrate_topic_tags.py .
 
 RUN mkdir -p /app/logs
 
