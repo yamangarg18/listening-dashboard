@@ -6,7 +6,7 @@ and Stage 3 (curation/brief generation).
 
 import json
 import time
-from typing import List, Dict
+from typing import List, Dict, Optional
 
 import openai
 from openai import OpenAI
@@ -131,6 +131,7 @@ RESPONSE_SCHEMA = {
             "items": {
                 "type": "object",
                 "properties": {
+                    "article_number": {"type": "integer"},
                     "title": {"type": "string"},
                     "one_line_summary": {"type": "string"},
                     "why_it_matters": {"type": "string"},
@@ -142,7 +143,7 @@ RESPONSE_SCHEMA = {
                     "framework_mapping": {"type": "array", "items": {"type": "string"}},
                     "half_life_class": {"type": "string", "enum": ["Policy", "Research", "Funding", "Partnership", "Discourse"]}
                 },
-                "required": ["title", "one_line_summary", "why_it_matters", "signal_level", "confidence_score", "category", "key_entities", "topic_tags", "framework_mapping", "half_life_class"],
+                "required": ["article_number", "title", "one_line_summary", "why_it_matters", "signal_level", "confidence_score", "category", "key_entities", "topic_tags", "framework_mapping", "half_life_class"],
                 "additionalProperties": False
             }
         }
@@ -157,7 +158,8 @@ def _build_user_prompt(articles: List[Dict], topic: str) -> str:
     lines = [f"Topic: {topic}\n"]
     lines.append(f"Analyze the following {len(articles)} articles. "
                  f"Return a JSON object with an \"articles\" array containing "
-                 f"one analysis object per article, in the same order as provided.\n")
+                 f"one analysis object per article. Set \"article_number\" to the "
+                 f"number shown in that article's \"Article N:\" header.\n")
     lines.append("Articles:")
     
     for i, article in enumerate(articles, 1):
@@ -196,8 +198,9 @@ def analyze_articles(articles: List[Dict], topic: str) -> List[Dict]:
         topic: The monitoring topic (e.g., "Physical AI")
     
     Returns:
-        List of analysis dicts, one per article, in the same order.
-        Each dict has fields defined in the response schema.
+        List the same length as articles. Position i holds the analysis
+        for articles[i] (fields from the response schema), or None if the
+        model returned no usable analysis for it.
     
     Raises:
         Exception: If the API call fails or returns invalid JSON.
@@ -250,15 +253,46 @@ def analyze_articles(articles: List[Dict], topic: str) -> List[Dict]:
         logger.warning(f"Non-stop finish_reason: {finish_reason}")
     
     articles_result = result.get("articles", [])
-    if len(articles_result) != len(articles):
-        logger.warning(f"Article count mismatch: sent {len(articles)}, got {len(articles_result)}")
-    
+    aligned = _align_by_article_number(articles_result, len(articles))
+
     usage = response.usage
     if usage is not None:
-        logger.info(f"analyze_articles: analyzed {len(articles_result)} articles, "
+        matched = sum(1 for a in aligned if a is not None)
+        logger.info(f"analyze_articles: matched {matched}/{len(articles)} articles, "
                     f"prompt_tokens={usage.prompt_tokens}, completion_tokens={usage.completion_tokens}")
-    
-    return articles_result
+
+    return aligned
+
+
+def _align_by_article_number(results: List[Dict], expected: int) -> List[Optional[Dict]]:
+    """
+    Place each analysis at the position of the article it names.
+
+    The model echoes the 1-based "article_number" it was given. Results are
+    matched on that number, never on their position in the response, so a
+    dropped or reordered result cannot shift analyses onto the wrong article.
+    Missing, duplicate or out-of-range numbers leave None at that position;
+    reconciliation skips those entries and keeps them in the queue for retry.
+    """
+    aligned: List[Optional[Dict]] = [None] * expected
+    seen = set()
+    for item in results:
+        num = item.get("article_number")
+        if not isinstance(num, int) or not 1 <= num <= expected:
+            logger.warning(f"Dropping analysis with invalid article_number: {num!r}")
+            continue
+        if num in seen:
+            logger.warning(f"Duplicate analysis for article {num}; leaving it unmatched")
+            aligned[num - 1] = None
+            continue
+        seen.add(num)
+        analysis = {k: v for k, v in item.items() if k != "article_number"}
+        aligned[num - 1] = analysis
+
+    missing = expected - sum(1 for a in aligned if a is not None)
+    if missing:
+        logger.warning(f"{missing}/{expected} articles have no matched analysis; they stay in the queue")
+    return aligned
 
 
 def analyze_articles_batched(
@@ -277,7 +311,8 @@ def analyze_articles_batched(
         batch_size: Max articles per API call (default 10)
     
     Returns:
-        Combined list of analyses, in the same order as input articles.
+        List the same length as articles. Position i holds the analysis for
+        articles[i], or None if that article could not be analyzed.
     """
     all_analyses = []
     total_batches = (len(articles) + batch_size - 1) // batch_size
@@ -289,14 +324,17 @@ def analyze_articles_batched(
         
         try:
             analyses = analyze_articles(batch, topic)
-            all_analyses.extend(analyses)
         except Exception as e:
             logger.error(f"Batch {batch_num} failed: {e}")
+            analyses = [None] * len(batch)
+        # One slot per input article, so later batches never shift position.
+        all_analyses.extend(analyses)
         
         if i + batch_size < len(articles):
             time.sleep(1)
     
-    logger.info(f"analyze_articles_batched: completed {len(all_analyses)}/{len(articles)} analyses")
+    completed = sum(1 for a in all_analyses if a is not None)
+    logger.info(f"analyze_articles_batched: completed {completed}/{len(articles)} analyses")
     return all_analyses
 
 

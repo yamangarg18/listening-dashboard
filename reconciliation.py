@@ -133,12 +133,15 @@ def run_reconciliation() -> dict:
 
     # Step 3: Analyze with OpenAI
     analyses = analyze_articles_batched(articles_for_ai, TOPIC)
-    logger.info(f"OpenAI returned {len(analyses)} analyses for {len(articles_for_ai)} articles")
+    analyzed_count = sum(1 for a in analyses if a is not None)
+    logger.info(f"OpenAI returned {analyzed_count} analyses for {len(articles_for_ai)} articles")
 
-    # Step 4: Match analyses to queue entries by index
+    # Step 4: Pair analyses with queue entries. analyze_articles_batched
+    # returns one slot per article (None where analysis failed), already
+    # matched on article number, so position i belongs to entry i.
     paired = []
     for i, entry in enumerate(parsed_entries):
-        if i < len(analyses):
+        if i < len(analyses) and analyses[i] is not None:
             paired.append((entry, analyses[i]))
         else:
             logger.warning(f"No analysis for entry {i} ({entry.get('Title', 'unknown')}) — skipping")
@@ -294,7 +297,7 @@ def run_reconciliation() -> dict:
     # Step 8: Log summary and return
     summary = {
         "queue_entries": len(parsed_entries),
-        "analyzed": len(analyses),
+        "analyzed": analyzed_count,
         "new_entries": new_entries,
         "updated_entries": updated_entries,
         "archived_from_queue": archived_from_queue,
