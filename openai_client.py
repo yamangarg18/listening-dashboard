@@ -117,12 +117,18 @@ For each article, you must determine:
 9. Half-life class (how quickly this information decays: Policy, Research, Funding, Partnership, Discourse)
 
 Be precise. Be concise. Do not invent information not present in the article excerpt.
-Signal Level guidelines:
-- High: Major funding round, significant policy change, breakthrough research, major partnership, or something that demands immediate attention
-- Medium: Noteworthy development that adds to the knowledge base but doesn't require immediate action
-- Low: Tangentially relevant, minor update, or low-impact discourse
+Signal Level guidelines. High is rare: aim for no more than about 1 in 10 articles. When unsure between High and Medium, choose Medium.
+- High: only when the article reports something new (published within the last 7 days) and at least one of these applies:
+  - A funding round or acquisition of $50M or more in Physical AI or robotics
+  - A new or materially changed regulation, export control or government programme, actually announced or enacted by a government (not commentary about one)
+  - A major company entering, exiting or substantially repositioning in Physical AI (a new unit, a flagship product, a large deployment)
+  - A genuine technical breakthrough from a leading lab or company, with concrete evidence (not a routine paper)
+  - A development that directly affects an entity or priority named in the strategic context
+- Never High: commentary, opinion, explainers, market reports and forecasts, roundups, newsletters, trackers, lists and directory pages, routine research papers, events and conferences, funding below $50M, and anything older than 14 days.
+- Medium: noteworthy developments that add to the knowledge base but need no immediate action.
+- Low: tangentially relevant, minor updates, or low-impact discourse.
 
-Recency matters. Recent developments (published within the last 7 days) are inherently more actionable than older content. When two articles have similar strategic importance, the more recent one should receive a higher signal level. Articles older than 14 days should rarely receive "High" unless they represent a major, ongoing development.""".replace(
+Recency matters. When two articles have similar strategic importance, the more recent one should receive the higher signal level.""".replace(
     "{max_tags}", str(MAX_TAGS_PER_ARTICLE)
 ).replace("{allowed_tags}", "; ".join(TOPIC_TAGS))
 
