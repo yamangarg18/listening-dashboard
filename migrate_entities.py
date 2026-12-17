@@ -13,8 +13,8 @@ Run inside the pipeline container. See entities.py for the design.
         drops countries and generic terms, and classifies each entity's
         type with the model. Changes nothing in Notion. Writes
         logs/entities_plan.json and prints counts and the top entities.
-        Default N = 2: an entity mentioned in only one article gets no
-        page during the backfill (new articles create pages as needed).
+        Default N = 1: every entity gets a page, matching how new articles
+        are handled. Use N = 2 to skip entities mentioned only once.
 
     python migrate_entities.py apply --confirm
         Creates the planned entity pages, then links each article to its
@@ -33,7 +33,7 @@ import httpx
 
 from config import LISTENING_DASHBOARD_PAGE_ID, get_database_id, load_database_ids, save_database_ids
 from entities import (
-    BACK_RELATION_PROPERTY, ENTITY_TYPES, NAME_PROPERTY, RELATION_PROPERTY, TYPE_PROPERTY,
+    ALIASES_PROPERTY, BACK_RELATION_PROPERTY, ENTITY_TYPES, NAME_PROPERTY, RELATION_PROPERTY, TYPE_PROPERTY,
     EntityIndex, entity_key, entity_names, is_specific,
 )
 from logger import setup_logger
@@ -54,12 +54,16 @@ def setup() -> None:
         db_id = create_database(LISTENING_DASHBOARD_PAGE_ID, "Entities", {
             NAME_PROPERTY: {"title": {}},
             TYPE_PROPERTY: {"select": {"options": [{"name": t} for t in ENTITY_TYPES]}},
+            ALIASES_PROPERTY: {"rich_text": {}},
         })
         ids["entities"] = db_id
         save_database_ids(ids)
         print(f"Created Entities database: {db_id}")
     else:
         print(f"Entities database already set up: {ids['entities']}")
+    if get_database_property_types(ids["entities"]).get(ALIASES_PROPERTY) != "rich_text":
+        update_database(ids["entities"], {ALIASES_PROPERTY: {"rich_text": {}}})
+        print(f"Added '{ALIASES_PROPERTY}' to Entities")
 
     main_kb = get_database_id("main_kb")
     if get_database_property_types(main_kb).get(RELATION_PROPERTY) != "relation":
@@ -132,20 +136,47 @@ def plan(min_mentions: int) -> None:
                 keys.append(key)
         page_keys[page["id"]] = keys
 
+    # Merge acronyms into their full names ("BIS" -> "Bureau of Industry and
+    # Security") when the acronym is itself a listed entity.
+    stop = {"of", "and", "for", "the", "on", "in", "de"}
+    merge_into: Dict[str, str] = {}
+    for key in list(spellings):
+        words = [w for w in key.split() if w not in stop]
+        if len(words) >= 3:
+            acronym = "".join(w[0] for w in words)
+            if acronym in spellings and acronym != key and acronym not in merge_into:
+                merge_into[acronym] = key
+    for short, full in merge_into.items():
+        spellings[full].update(spellings.pop(short))
+    for pid, keys in page_keys.items():
+        mapped = []
+        for k in keys:
+            k = merge_into.get(k, k)
+            if k not in mapped:
+                mapped.append(k)
+        page_keys[pid] = mapped
+
     mentions = Counter(k for keys in page_keys.values() for k in keys)
     print(f"\nArticles: {len(pages)}   distinct entities: {len(mentions)}")
     for n in (1, 2, 3, 5, 10):
         print(f"  mentioned in >= {n:>2} articles: {sum(1 for c in mentions.values() if c >= n):>6}")
 
     chosen = [k for k, c in mentions.items() if c >= min_mentions]
-    entities = [{"key": k, "name": spellings[k].most_common(1)[0][0], "mentions": mentions[k],
-                 "example": example[k], "type": "Other"} for k in chosen]
+    def display_name(k):
+        # Prefer the most common spelling that is not the bare acronym.
+        names = [n for n, _ in spellings[k].most_common()]
+        full = [n for n in names if entity_key(n) == k]
+        return (full or names)[0]
+
+    entities = [{"key": k, "name": display_name(k), "mentions": mentions[k],
+                 "aliases": [n for n, _ in spellings[k].most_common(6) if n != display_name(k)],
+                 "example": example.get(k, ""), "type": "Other"} for k in chosen]
     entities.sort(key=lambda e: -e["mentions"])
     _classify(entities)
 
     plan_data = {
         "min_mentions": min_mentions,
-        "entities": {e["key"]: {"name": e["name"], "type": e["type"], "mentions": e["mentions"]} for e in entities},
+        "entities": {e["key"]: {"name": e["name"], "type": e["type"], "mentions": e["mentions"], "aliases": e["aliases"]} for e in entities},
         "pages": {pid: [k for k in keys if mentions[k] >= min_mentions] for pid, keys in page_keys.items()},
     }
     with open(PLAN_FILE, "w") as f:
@@ -160,7 +191,7 @@ def plan(min_mentions: int) -> None:
     for e in entities[:40]:
         print(f"  {e['mentions']:>5}  {e['name']}  [{e['type']}]")
     merged = sorted(((k, s) for k, s in spellings.items() if len(s) > 1 and k in plan_data["entities"]),
-                    key=lambda ks: -mentions[ks[0]])[:10]
+                    key=lambda ks: -mentions[ks[0]])[:15]
     if merged:
         print("\nExamples of spellings merged into one entity:")
         for k, s in merged:
@@ -193,7 +224,7 @@ def apply() -> None:
     todo = [(k, e) for k, e in plan_data["entities"].items() if k not in index.ids]
     logger.info(f"Creating {len(todo)} entity pages ({len(plan_data['entities']) - len(todo)} already exist)")
     for i, (key, e) in enumerate(todo, 1):
-        _retry(index.get_or_create, e["name"], e["type"])
+        _retry(index.get_or_create, e["name"], e["type"], e.get("aliases", []))
         if i % 250 == 0:
             logger.info(f"Entity pages: {i}/{len(todo)}")
 
@@ -225,7 +256,7 @@ if __name__ == "__main__":
     if cmd == "setup":
         setup()
     elif cmd == "plan":
-        n = int(sys.argv[sys.argv.index("--min-mentions") + 1]) if "--min-mentions" in sys.argv else 2
+        n = int(sys.argv[sys.argv.index("--min-mentions") + 1]) if "--min-mentions" in sys.argv else 1
         plan(n)
     elif cmd == "apply" and "--confirm" in sys.argv:
         apply()
