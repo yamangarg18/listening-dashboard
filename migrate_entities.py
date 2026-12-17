@@ -53,7 +53,7 @@ logger = setup_logger("migrate_entities")
 OUT_DIR = "logs"
 PLAN_FILE = os.path.join(OUT_DIR, "entities_plan.json")
 EXTRACT_FILE = os.path.join(OUT_DIR, "entities_extracted.json")
-EXTRACT_BATCH = 20
+EXTRACT_BATCH = 10
 PROGRESS_FILE = os.path.join(OUT_DIR, "entities_progress.txt")
 CLASSIFY_BATCH = 120
 
@@ -158,7 +158,8 @@ def _extract_batch(batch: List[dict]) -> Dict[str, List[dict]]:
         "with its type. Use each entity's common full name (\"Nvidia\", not \"NVIDIA Corp.\"; \"Bureau of "
         "Industry and Security\", not \"BIS\"). Leave out countries, regions, generic terms (\"AI\", "
         "\"robotics\", \"humanoid robots\") and the publication that published the article. "
-        "Return an empty list when there are none. Types: " + "; ".join(ENTITY_TYPES) + "."
+        "Return exactly one entry for every article number you were given, in order, even when its "
+        "entity list is empty. Types: " + "; ".join(ENTITY_TYPES) + "."
     )
     lines = []
     for n, page in enumerate(batch, 1):
@@ -184,6 +185,10 @@ def _extract_batch(batch: List[dict]) -> Dict[str, List[dict]]:
     else:
         return {}
     out: Dict[str, List[dict]] = {}
+    returned = {item.get("article_number") for item in items}
+    skipped = [n for n in range(1, len(batch) + 1) if n not in returned]
+    if skipped:
+        logger.info(f"Model skipped {len(skipped)} of {len(batch)} articles in a batch; they will be retried on the next run")
     for item in items:
         num = item.get("article_number")
         if isinstance(num, int) and 1 <= num <= len(batch) and batch[num - 1]["id"] not in out:
