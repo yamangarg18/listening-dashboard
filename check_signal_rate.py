@@ -44,7 +44,7 @@ def main(n: int) -> None:
     downgraded = [(p, a) for p, a in pairs if a.get("signal_downgraded")]
     print(f"\nDowngraded from High by the code check: {len(downgraded)}")
     for p, a in downgraded:
-        print(f"  - {clean_title(p.get('Title'))[:90]}  [{a.get('article_type')}, {a.get('high_criterion')}]")
+        print(f"  - {clean_title(p.get('Title'))[:80]}  [{a['signal_downgraded'][16:]}]")
     print("\nStill High:")
     for p, a in pairs:
         if a.get("signal_level") == "High":

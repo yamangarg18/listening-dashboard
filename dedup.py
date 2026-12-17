@@ -110,7 +110,12 @@ def deduplicate_against_db(
     """
     new_results: List[Dict] = []
     duplicates: List[Dict] = []
-    
+
+    # Accepted results join the comparison set, so two copies of a story
+    # in the same batch are caught too, not only copies already stored.
+    existing_urls = set(existing_urls)
+    existing_titles = list(existing_titles)
+
     url_match_count = 0
     title_match_count = 0
     
@@ -120,6 +125,8 @@ def deduplicate_against_db(
         
         if not url:
             new_results.append(result)
+            if title:
+                existing_titles.append(title)
             continue
         
         normalized_url = _normalize_url(url)
@@ -143,6 +150,9 @@ def deduplicate_against_db(
         
         if not is_title_duplicate:
             new_results.append(result)
+            existing_urls.add(normalized_url)
+            if title:
+                existing_titles.append(title)
     
     logger.info(f"deduplicate_against_db: {len(results)} results → {len(new_results)} new, {len(duplicates)} dupes (url_match={url_match_count}, title_match={title_match_count})")
     

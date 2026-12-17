@@ -5,6 +5,7 @@ and Stage 3 (curation/brief generation).
 """
 
 import json
+import re
 import time
 from typing import List, Dict, Optional
 
@@ -117,6 +118,7 @@ For each article, you must determine:
 9. Half-life class (how quickly this information decays: Policy, Research, Funding, Partnership, Discourse)
 10. Article type: news (reports a specific new event), commentary (opinion, analysis, explainer), roundup (newsletter, weekly digest, list of several events), report (market or industry report, forecast, survey), research (paper or preprint), event (conference, expo, workshop), directory (tracker, database, index or listing page), or other
 11. High criterion: which High-signal rule the article meets (funding_50m_plus, government_action, major_entrant, breakthrough, strategic_priority), or none
+12. Funding amount: the size in millions of US dollars of the funding round or acquisition the article reports (convert other currencies approximately), or 0 if it reports none
 
 Be precise. Be concise. Do not invent information not present in the article excerpt.
 Signal Level guidelines. High is rare: aim for no more than about 1 in 10 articles. When unsure between High and Medium, choose Medium.
@@ -140,23 +142,47 @@ ARTICLE_TYPES = ["news", "commentary", "roundup", "report", "research", "event",
 HIGH_CRITERIA = ["funding_50m_plus", "government_action", "major_entrant", "breakthrough", "strategic_priority", "none"]
 
 
-def enforce_signal_rules(analysis: Dict) -> Dict:
+# Titles of pages that collect several items (trackers, digests, weekly
+# funding lists). The model kept labelling these "news"; matching the
+# title is more reliable than its self-reported article_type.
+NOT_NEWS_TITLE_PATTERNS = re.compile(
+    r"\btrackers?\b|round-?ups?\b|\bdigest\b|\bnewsletter\b|daily brief|"
+    r"\bweekly\b|\b(this|last) week\b|\bweek \d+ of\b|funding (watch|rounds|news)|"
+    r"\bwho just raised\b|^articles for\b|\+\s?\d+ more\b|\bevery .{0,30}\bround\b|"
+    r"\b(rounds|deals|startups|companies) (of|in) (the last|20\d\d)\b|\bradar\b|"
+    r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.? \d{1,2}\s*[–—-]\s*\d{1,2}\b",
+    re.IGNORECASE,
+)
+MIN_HIGH_FUNDING_USD_MILLIONS = 50
+
+
+def enforce_signal_rules(analysis: Dict, title: str = "") -> Dict:
     """
-    Downgrade High to Medium unless the article is news (or research with a
-    breakthrough) and names a High criterion. The model was told this rule
-    but applied it loosely: roundups, trackers, commentary and sub-$50M
-    rounds were still rated High. Sets "signal_downgraded" when it acts.
+    Downgrade High to Medium unless all of these hold:
+    - the article is news (or research with criterion "breakthrough")
+    - it names a High criterion
+    - its title does not look like a tracker, digest or weekly roundup
+    - a "funding_50m_plus" claim comes with a reported amount of $50M+
+    The model was told these rules but applied them loosely. Sets
+    "signal_downgraded" with the reason when it acts.
     """
     if analysis.get("signal_level") != "High":
         return analysis
     article_type = analysis.get("article_type")
     criterion = analysis.get("high_criterion", "none")
-    eligible = criterion != "none" and (
-        article_type == "news" or (article_type == "research" and criterion == "breakthrough")
-    )
-    if not eligible:
+    title = title or analysis.get("title", "")
+    reason = None
+    if criterion == "none":
+        reason = "no High criterion"
+    elif not (article_type == "news" or (article_type == "research" and criterion == "breakthrough")):
+        reason = f"article type {article_type}"
+    elif NOT_NEWS_TITLE_PATTERNS.search(" ".join(str(title).split())):
+        reason = "title looks like a tracker or roundup"
+    elif criterion == "funding_50m_plus" and (analysis.get("funding_amount_usd_millions") or 0) < MIN_HIGH_FUNDING_USD_MILLIONS:
+        reason = f"funding ${analysis.get('funding_amount_usd_millions') or 0:g}M is below ${MIN_HIGH_FUNDING_USD_MILLIONS}M"
+    if reason:
         analysis["signal_level"] = "Medium"
-        analysis["signal_downgraded"] = f"High -> Medium ({article_type}, criterion {criterion})"
+        analysis["signal_downgraded"] = f"High -> Medium: {reason}"
     return analysis
 
 
@@ -180,9 +206,10 @@ RESPONSE_SCHEMA = {
                     "framework_mapping": {"type": "array", "items": {"type": "string"}},
                     "half_life_class": {"type": "string", "enum": ["Policy", "Research", "Funding", "Partnership", "Discourse"]},
                     "article_type": {"type": "string", "enum": ARTICLE_TYPES},
-                    "high_criterion": {"type": "string", "enum": HIGH_CRITERIA}
+                    "high_criterion": {"type": "string", "enum": HIGH_CRITERIA},
+                    "funding_amount_usd_millions": {"type": "number"}
                 },
-                "required": ["article_number", "title", "one_line_summary", "why_it_matters", "signal_level", "confidence_score", "category", "key_entities", "topic_tags", "framework_mapping", "half_life_class", "article_type", "high_criterion"],
+                "required": ["article_number", "title", "one_line_summary", "why_it_matters", "signal_level", "confidence_score", "category", "key_entities", "topic_tags", "framework_mapping", "half_life_class", "article_type", "high_criterion", "funding_amount_usd_millions"],
                 "additionalProperties": False
             }
         }
@@ -293,6 +320,10 @@ def analyze_articles(articles: List[Dict], topic: str) -> List[Dict]:
     
     articles_result = result.get("articles", [])
     aligned = _align_by_article_number(articles_result, len(articles))
+    aligned = [
+        enforce_signal_rules(a, articles[i].get("title", "")) if a is not None else None
+        for i, a in enumerate(aligned)
+    ]
 
     usage = response.usage
     if usage is not None:
@@ -326,7 +357,7 @@ def _align_by_article_number(results: List[Dict], expected: int) -> List[Optiona
             continue
         seen.add(num)
         analysis = {k: v for k, v in item.items() if k != "article_number"}
-        aligned[num - 1] = enforce_signal_rules(analysis)
+        aligned[num - 1] = analysis
 
     missing = expected - sum(1 for a in aligned if a is not None)
     if missing:
