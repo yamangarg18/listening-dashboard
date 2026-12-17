@@ -23,6 +23,8 @@ from openai_client import analyze_articles_batched
 from parallel_client import _normalize_url, clean_title
 from escalation import check_and_escalate
 from topic_tags import clean_topic_tags
+from entities import EntityIndex, RELATION_PROPERTY, entity_names
+from config import load_database_ids
 from logger import setup_logger
 
 logger = setup_logger("reconciliation")
@@ -161,6 +163,13 @@ def run_reconciliation() -> dict:
     list_types = {name: property_types.get(name, "rich_text") for name in LIST_TEXT_PROPERTIES}
     logger.info(f"Main KB list property types: {list_types}")
 
+    # Link articles to the Entities database once it exists (set up by
+    # migrate_entities.py); until then only the Key Entities text is written.
+    entity_index = None
+    entities_db_id = load_database_ids().get("entities")
+    if entities_db_id and property_types.get(RELATION_PROPERTY) == "relation":
+        entity_index = EntityIndex(entities_db_id)
+
     # Step 1: Read Ingestion Queue
     raw_pages = query_database(iq_id)
     parsed_entries = [parse_page_properties(p) for p in raw_pages]
@@ -267,9 +276,19 @@ def run_reconciliation() -> dict:
                         "rich_text": [{"type": "text", "text": {"content": updated_log}}]
                     }
 
-                for prop_name, analysis_key in (("Key Entities", "key_entities"), ("Topic Tags", "topic_tags")):
-                    merged = _names_from_property(existing_entry.get(prop_name)) + analysis.get(analysis_key, [])
+                new_names = {
+                    "Key Entities": entity_names(analysis.get("key_entities")),
+                    "Topic Tags": analysis.get("topic_tags", []),
+                }
+                for prop_name, names in new_names.items():
+                    merged = _names_from_property(existing_entry.get(prop_name)) + names
                     update_props[prop_name] = _list_property_value(merged, list_types[prop_name], prop_name)
+                if entity_index:
+                    linked = list(existing_entry.get(RELATION_PROPERTY) or [])
+                    for pid in entity_index.ids_for(analysis.get("key_entities")):
+                        if pid not in linked:
+                            linked.append(pid)
+                    update_props[RELATION_PROPERTY] = {"relation": [{"id": pid} for pid in linked[:100]]}
 
                 update_page(existing_id, update_props)
                 time.sleep(0.35)
@@ -315,7 +334,9 @@ def run_reconciliation() -> dict:
                         "Extract Content": False,
                     },
                 )
-                props["Key Entities"] = _list_property_value(analysis.get("key_entities", []), list_types["Key Entities"])
+                props["Key Entities"] = _list_property_value(entity_names(analysis.get("key_entities")), list_types["Key Entities"])
+                if entity_index:
+                    props[RELATION_PROPERTY] = {"relation": [{"id": pid} for pid in entity_index.ids_for(analysis.get("key_entities"))]}
                 props["Topic Tags"] = _list_property_value(analysis.get("topic_tags", []), list_types["Topic Tags"], "Topic Tags")
                 create_page(main_kb_id, props)
                 time.sleep(0.35)

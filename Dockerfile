@@ -25,6 +25,8 @@ COPY migrate_topic_tags.py .
 COPY run_health.py .
 COPY check_signal_rate.py .
 COPY clean_titles.py .
+COPY entities.py .
+COPY migrate_entities.py .
 COPY signal_examples.json .
 
 RUN mkdir -p /app/logs

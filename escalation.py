@@ -11,6 +11,7 @@ from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 
 from config import SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, ESCALATION_TO_EMAIL, TOPIC
+from entities import specific_keys
 from logger import setup_logger
 
 logger = setup_logger("escalation")
@@ -100,29 +101,11 @@ def send_escalation_email(entry: dict) -> bool:
     return False
 
 
-# Entities too broad to show that two articles cover the same story.
-GENERIC_ENTITIES = {
-    "ai", "artificial intelligence", "physical ai", "embodied ai", "robotics", "robots", "robot",
-    "humanoid robots", "humanoids", "autonomous vehicles", "drones", "government", "startups",
-    "us", "usa", "united states", "america", "china", "india", "japan", "south korea", "korea",
-    "taiwan", "singapore", "europe", "eu", "european union", "uk", "united kingdom", "germany",
-    "france", "uae", "middle east", "global",
-}
 SAME_STORY_TITLE_SIMILARITY = 0.75
 
 
-def _entity_key(name: str) -> str:
-    key = re.sub(r"[^a-z0-9 ]", " ", str(name).lower())
-    key = re.sub(r"\b(inc|ltd|llc|corp|corporation|co|plc|gmbh|ag|sa)\b", " ", key)
-    return " ".join(key.split())
-
-
 def _specific_entities(entry: dict) -> set:
-    names = entry.get("key_entities") or []
-    if isinstance(names, str):
-        names = names.split(",")
-    keys = {_entity_key(n) for n in names}
-    return {k for k in keys if k and k not in GENERIC_ENTITIES}
+    return specific_keys(entry.get("key_entities"))
 
 
 def _same_story(a: dict, b: dict) -> bool:

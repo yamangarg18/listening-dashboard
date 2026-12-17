@@ -16,6 +16,7 @@ from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_excep
 from config import TOPIC
 from logger import setup_logger
 from topic_tags import TOPIC_TAGS, MAX_TAGS_PER_ARTICLE
+from entities import ENTITY_TYPES
 
 logger = setup_logger("openai_client")
 
@@ -111,7 +112,7 @@ For each article, you must determine:
 3. Signal level (High / Medium / Low)
 4. Confidence score (0.0 to 1.0)
 5. Category (one of: Competitor Move, Policy Change, Research, Funding, Partnership, Discourse, Other)
-6. Key entities (companies, people, technologies, countries mentioned)
+6. Key entities: the specific companies, people, universities or labs, government bodies and named products the article is about, each with its type. Use each entity's common full name (e.g. "Nvidia", not "NVIDIA Corp."). Leave out countries, regions and generic terms such as "AI" or "robotics"; regions go in topic tags.
 7. Topic tags: 1 to {max_tags} tags from the allowed list below, most relevant first. Use only these exact tags; include a region tag when the article is clearly about one region.
    Allowed topic tags: {allowed_tags}
 8. Framework mapping (which strategic frameworks this is relevant to, from: Four Schools, GTM, Tech Stack, Taxonomy, Policy, Academic, Industry Vertical)
@@ -201,7 +202,18 @@ RESPONSE_SCHEMA = {
                     "signal_level": {"type": "string", "enum": ["High", "Medium", "Low"]},
                     "confidence_score": {"type": "number"},
                     "category": {"type": "string", "enum": ["Competitor Move", "Policy Change", "Research", "Funding", "Partnership", "Discourse", "Other"]},
-                    "key_entities": {"type": "array", "items": {"type": "string"}},
+                    "key_entities": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "type": {"type": "string", "enum": ENTITY_TYPES},
+                            },
+                            "required": ["name", "type"],
+                            "additionalProperties": False,
+                        },
+                    },
                     "topic_tags": {"type": "array", "items": {"type": "string", "enum": TOPIC_TAGS}},
                     "framework_mapping": {"type": "array", "items": {"type": "string"}},
                     "half_life_class": {"type": "string", "enum": ["Policy", "Research", "Funding", "Partnership", "Discourse"]},
