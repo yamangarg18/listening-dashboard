@@ -8,6 +8,13 @@ Run inside the pipeline container. See entities.py for the design.
         Entities "Articles". Saves its ID as "entities" in
         database_ids.json. Safe to re-run. Adds columns; changes no rows.
 
+    python migrate_entities.py extract
+        Re-extracts entities from every article's content (title, one-line
+        summary, why it matters, excerpt) with the model, each with a type.
+        The existing Key Entities text was too thin to build from (34% of
+        articles empty, 1.2 names per article). Changes nothing in Notion.
+        Writes logs/entities_extracted.json and resumes from it.
+
     python migrate_entities.py plan [--min-mentions N]
         Reads every article's Key Entities, merges spelling variants,
         drops countries and generic terms, and classifies each entity's
@@ -18,7 +25,9 @@ Run inside the pipeline container. See entities.py for the design.
 
     python migrate_entities.py apply --confirm
         Creates the planned entity pages, then links each article to its
-        entities. Resumes where it stopped (logs/entities_progress.txt).
+        entities and rewrites its Key Entities text from the same canonical
+        names, so text and links agree. Resumes where it stopped
+        (logs/entities_progress.txt).
 """
 
 import json
@@ -37,12 +46,14 @@ from entities import (
     EntityIndex, entity_key, entity_names, is_specific,
 )
 from logger import setup_logger
-from notion_client import get_database_property_types, parse_page_properties, query_database, update_database, update_page
+from notion_client import _format_rich_text, get_database_property_types, parse_page_properties, query_database, update_database, update_page
 
 logger = setup_logger("migrate_entities")
 
 OUT_DIR = "logs"
 PLAN_FILE = os.path.join(OUT_DIR, "entities_plan.json")
+EXTRACT_FILE = os.path.join(OUT_DIR, "entities_extracted.json")
+EXTRACT_BATCH = 20
 PROGRESS_FILE = os.path.join(OUT_DIR, "entities_progress.txt")
 CLASSIFY_BATCH = 120
 
@@ -117,16 +128,137 @@ def _classify(entities: List[dict]) -> None:
         list(pool.map(run, batches))
 
 
+def _clip(value, limit: int) -> str:
+    return " ".join(str(value or "").split())[:limit]
+
+
+def _extract_batch(batch: List[dict]) -> Dict[str, List[dict]]:
+    from openai_client import client
+
+    schema = {
+        "type": "object",
+        "properties": {"articles": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "article_number": {"type": "integer"},
+                "entities": {"type": "array", "items": {
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}, "type": {"type": "string", "enum": ENTITY_TYPES}},
+                    "required": ["name", "type"], "additionalProperties": False,
+                }},
+            },
+            "required": ["article_number", "entities"], "additionalProperties": False,
+        }}},
+        "required": ["articles"], "additionalProperties": False,
+    }
+    system = (
+        "You extract named entities from articles in a Physical AI / robotics intelligence knowledge base. "
+        "For each article list every specific company, person, university or lab, government body or "
+        "regulator, investor and named product the article is about or mentions as a participant, each "
+        "with its type. Use each entity's common full name (\"Nvidia\", not \"NVIDIA Corp.\"; \"Bureau of "
+        "Industry and Security\", not \"BIS\"). Leave out countries, regions, generic terms (\"AI\", "
+        "\"robotics\", \"humanoid robots\") and the publication that published the article. "
+        "Return an empty list when there are none. Types: " + "; ".join(ENTITY_TYPES) + "."
+    )
+    lines = []
+    for n, page in enumerate(batch, 1):
+        lines.append(
+            f"Article {n}:\nTitle: {_clip(page.get('Title'), 200)}\n"
+            f"Summary: {_clip(page.get('One-Line Summary'), 300)}\n"
+            f"Why it matters: {_clip(page.get('Why It Matters'), 300)}\n"
+            f"Excerpt: {_clip(page.get('Raw Summary'), 700)}"
+        )
+    for attempt in range(3):
+        try:
+            r = client.chat.completions.create(
+                model="gpt-4o-mini",
+                messages=[{"role": "system", "content": system}, {"role": "user", "content": "\n---\n".join(lines)}],
+                response_format={"type": "json_schema", "json_schema": {"name": "article_entities", "strict": True, "schema": schema}},
+                temperature=0, max_tokens=8000,
+            )
+            items = json.loads(r.choices[0].message.content or "{}").get("articles", [])
+            break
+        except Exception as e:
+            logger.warning(f"Extract batch failed (attempt {attempt + 1}): {e}")
+            time.sleep(5 * (attempt + 1))
+    else:
+        return {}
+    out: Dict[str, List[dict]] = {}
+    for item in items:
+        num = item.get("article_number")
+        if isinstance(num, int) and 1 <= num <= len(batch) and batch[num - 1]["id"] not in out:
+            ents = [{"name": " ".join(e["name"].split()), "type": e["type"]}
+                    for e in item.get("entities", []) if is_specific(e.get("name", ""))]
+            out[batch[num - 1]["id"]] = ents
+    return out
+
+
+def extract() -> None:
+    import threading
+
+    os.makedirs(OUT_DIR, exist_ok=True)
+    pages = [parse_page_properties(p) for p in query_database(get_database_id("main_kb"))]
+    results: Dict[str, List[dict]] = {}
+    if os.path.exists(EXTRACT_FILE):
+        with open(EXTRACT_FILE) as f:
+            results = json.load(f)
+    todo = [p for p in pages if p["id"] not in results]
+    batches = [todo[i:i + EXTRACT_BATCH] for i in range(0, len(todo), EXTRACT_BATCH)]
+    logger.info(f"Extracting entities from {len(todo)} articles in {len(batches)} batches ({len(results)} already done)")
+    lock = threading.Lock()
+    finished = [0]
+
+    def run(batch):
+        got = _extract_batch(batch)
+        with lock:
+            results.update(got)
+            finished[0] += 1
+            if finished[0] % 25 == 0 or finished[0] == len(batches):
+                with open(EXTRACT_FILE, "w") as f:
+                    json.dump(results, f, ensure_ascii=False)
+                logger.info(f"Batches done: {finished[0]}/{len(batches)}")
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(run, batches))
+    with open(EXTRACT_FILE, "w") as f:
+        json.dump(results, f, ensure_ascii=False)
+
+    counts = [len(results.get(p["id"], [])) for p in pages]
+    keys = {entity_key(e["name"]) for ents in results.values() for e in ents}
+    missing = sum(1 for p in pages if p["id"] not in results)
+    print(f"\nArticles: {len(pages)}   extracted: {len(pages) - missing}   failed (re-run to retry): {missing}")
+    print(f"Articles with no entities: {sum(1 for c in counts if c == 0)}")
+    print(f"Average entities per article: {sum(counts) / max(len(pages), 1):.1f}")
+    print(f"Distinct entities (before merging spellings): {len(keys)}")
+    print("\nSample:")
+    for p in pages[:: max(1, len(pages) // 8)][:8]:
+        ents = results.get(p["id"], [])
+        print(f"  {_clip(p.get('Title'), 70)}\n    -> {', '.join(e['name'] + ' [' + e['type'] + ']' for e in ents) or '(none)'}")
+    print(f"\nSaved {EXTRACT_FILE}. Nothing in Notion was changed.")
+
+
 def plan(min_mentions: int) -> None:
     os.makedirs(OUT_DIR, exist_ok=True)
     pages = [parse_page_properties(p) for p in query_database(get_database_id("main_kb"))]
 
+    extracted: Dict[str, List[dict]] = {}
+    if os.path.exists(EXTRACT_FILE):
+        with open(EXTRACT_FILE) as f:
+            extracted = json.load(f)
+        print(f"Using extracted entities for {len(extracted)} articles, plus existing Key Entities text")
+    else:
+        print("No extracted entities found; using existing Key Entities text only (run 'extract' first for full coverage)")
+
     spellings: Dict[str, Counter] = defaultdict(Counter)
+    type_votes: Dict[str, Counter] = defaultdict(Counter)
     page_keys: Dict[str, List[str]] = {}
     example: Dict[str, str] = {}
     for page in pages:
         keys = []
-        for name in entity_names(page.get("Key Entities")):
+        for ent in extracted.get(page["id"], []):
+            type_votes[entity_key(ent["name"])][ent["type"]] += 1
+        names = [e["name"] for e in extracted.get(page["id"], [])] + entity_names(page.get("Key Entities"))
+        for name in names:
             if not is_specific(name):
                 continue
             key = entity_key(name)
@@ -148,6 +280,7 @@ def plan(min_mentions: int) -> None:
                 merge_into[acronym] = key
     for short, full in merge_into.items():
         spellings[full].update(spellings.pop(short))
+        type_votes[full].update(type_votes.pop(short, Counter()))
     for pid, keys in page_keys.items():
         mapped = []
         for k in keys:
@@ -172,12 +305,18 @@ def plan(min_mentions: int) -> None:
                  "aliases": [n for n, _ in spellings[k].most_common(6) if n != display_name(k)],
                  "example": example.get(k, ""), "type": "Other"} for k in chosen]
     entities.sort(key=lambda e: -e["mentions"])
-    _classify(entities)
+    for e in entities:
+        if type_votes.get(e["key"]):
+            e["type"] = type_votes[e["key"]].most_common(1)[0][0]
+    _classify([e for e in entities if not type_votes.get(e["key"])])
 
     plan_data = {
         "min_mentions": min_mentions,
         "entities": {e["key"]: {"name": e["name"], "type": e["type"], "mentions": e["mentions"], "aliases": e["aliases"]} for e in entities},
         "pages": {pid: [k for k in keys if mentions[k] >= min_mentions] for pid, keys in page_keys.items()},
+        # Key Entities text rewritten from canonical names (all mentions,
+        # not only those that get a page), so text and links agree.
+        "texts": {pid: ",".join(display_name(k).replace(",", "") for k in keys) for pid, keys in page_keys.items()},
     }
     with open(PLAN_FILE, "w") as f:
         json.dump(plan_data, f, ensure_ascii=False)
@@ -232,14 +371,19 @@ def apply() -> None:
     if os.path.exists(PROGRESS_FILE):
         with open(PROGRESS_FILE) as f:
             done = {line.strip() for line in f if line.strip()}
-    pages = [(pid, keys) for pid, keys in plan_data["pages"].items() if keys and pid not in done]
+    texts = plan_data.get("texts", {})
+    write_text = get_database_property_types(main_kb).get("Key Entities") == "rich_text"
+    pages = [(pid, keys) for pid, keys in plan_data["pages"].items() if (keys or texts.get(pid)) and pid not in done]
     logger.info(f"Linking {len(pages)} articles ({len(done)} already done)")
     failed = 0
     with open(PROGRESS_FILE, "a") as progress:
         for i, (pid, keys) in enumerate(pages, 1):
             rel = [{"id": index.ids[k]} for k in keys if k in index.ids][:100]
+            props = {RELATION_PROPERTY: {"relation": rel}}
+            if write_text and pid in texts:
+                props["Key Entities"] = {"rich_text": _format_rich_text(texts[pid])}
             try:
-                _retry(update_page, pid, {RELATION_PROPERTY: {"relation": rel}})
+                _retry(update_page, pid, props)
                 progress.write(pid + "\n")
                 progress.flush()
             except Exception as e:
@@ -255,6 +399,8 @@ if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "setup":
         setup()
+    elif cmd == "extract":
+        extract()
     elif cmd == "plan":
         n = int(sys.argv[sys.argv.index("--min-mentions") + 1]) if "--min-mentions" in sys.argv else 1
         plan(n)
