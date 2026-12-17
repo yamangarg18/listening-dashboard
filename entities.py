@@ -38,6 +38,13 @@ GENERIC_ENTITIES = {
     "us", "usa", "united states", "america", "china", "india", "japan", "south korea", "korea",
     "taiwan", "singapore", "europe", "eu", "european union", "uk", "united kingdom", "germany",
     "france", "uae", "middle east", "global", "asia", "north america",
+    # Generic roles and groups the model sometimes lists as if they were names.
+    "expert", "experts", "analyst", "analysts", "researcher", "researchers", "scientist",
+    "scientists", "engineer", "engineers", "ceo", "cto", "founder", "founders", "co founder",
+    "official", "officials", "lawmakers", "regulators", "investor", "investors", "venture capitalists",
+    "company", "companies", "startup", "manufacturers", "customers", "users", "workers",
+    "author", "authors", "spokesperson", "executives", "leaders", "industry experts",
+    "the company", "unnamed company", "unknown",
 }
 
 NAME_PROPERTY = "Name"
