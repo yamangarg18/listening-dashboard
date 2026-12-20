@@ -16,6 +16,14 @@ from notion_client import log_pipeline_run
 logger = setup_logger("scheduler")
 
 
+def _log_run_safe(run_type: str, summary: dict, duration: float) -> None:
+    """Write the Pipeline Runs row; a Notion failure here must not stop alerts."""
+    try:
+        log_pipeline_run(run_type, summary, duration)
+    except Exception as e:
+        logger.error(f"Could not log {run_type} to Pipeline Runs: {e}")
+
+
 def _run_cycle_safe(cycle_number: int) -> None:
     """
     Wrapper that runs a search cycle and catches ALL exceptions.
@@ -25,14 +33,18 @@ def _run_cycle_safe(cycle_number: int) -> None:
     try:
         from main import run_search_cycle
         summary = run_search_cycle(cycle_number)
-        duration = time.time() - start_time
-        log_pipeline_run(f"Cycle {cycle_number}", summary, duration)
-        if not summary["success"]:
-            logger.error(f"Cycle {cycle_number} failed: {summary.get('error')}")
     except Exception as e:
-        duration = time.time() - start_time
         logger.error(f"Cycle {cycle_number} crashed: {e}", exc_info=True)
-        log_pipeline_run(f"Cycle {cycle_number}", {"success": False, "error": str(e), "ingestion": None, "reconciliation": None}, duration)
+        summary = {"success": False, "status": "failed", "error": f"Crashed: {e}", "ingestion": None, "reconciliation": None}
+    duration = time.time() - start_time
+    _log_run_safe(f"Cycle {cycle_number}", summary, duration)
+
+    from run_health import classify_cycle, report_run
+    status, problems = classify_cycle(summary)
+    if status != "success":
+        logger.error(f"Cycle {cycle_number} {status}: {problems[:3]}")
+    workload = (summary.get("reconciliation") or {}).get("queue_entries", 0) or 0
+    report_run(f"Search cycle {cycle_number}", status, problems, workload)
 
 
 def _run_brief_safe() -> None:
@@ -43,14 +55,17 @@ def _run_brief_safe() -> None:
     try:
         from curation import run_daily_brief
         summary = run_daily_brief()
-        duration = time.time() - start_time
-        log_pipeline_run("Daily Brief", summary, duration)
-        if not summary["brief_generated"]:
-            logger.error(f"Daily brief failed: {summary.get('errors')}")
     except Exception as e:
-        duration = time.time() - start_time
         logger.error(f"Daily brief crashed: {e}", exc_info=True)
-        log_pipeline_run("Daily Brief", {"brief_generated": False, "errors": [str(e)], "entries_scored": 0}, duration)
+        summary = {"brief_generated": False, "errors": [f"Crashed: {e}"], "entries_scored": 0}
+    duration = time.time() - start_time
+    _log_run_safe("Daily Brief", summary, duration)
+
+    from run_health import classify_brief, report_run
+    status, problems = classify_brief(summary)
+    if status != "success":
+        logger.error(f"Daily brief {status}: {problems[:3]}")
+    report_run("Daily brief", status, problems, workload=1)
 
 
 def _run_extract_poll_safe() -> None:

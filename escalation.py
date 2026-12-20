@@ -4,11 +4,14 @@ Sends immediate email alert when Stage 2 detects major events.
 Implemented in Chunk 12.
 """
 
+import difflib
+import re
 import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 
 from config import SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, ESCALATION_TO_EMAIL, TOPIC
+from entities import specific_keys
 from logger import setup_logger
 
 logger = setup_logger("escalation")
@@ -40,6 +43,35 @@ Listening Pipeline — Automated Alert
 """
 
 
+def send_plain_email(subject: str, body: str) -> bool:
+    """
+    Send a plain-text email to ESCALATION_TO_EMAIL. Never raises:
+    email failures are logged and returned as False.
+    """
+    if not all([SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, ESCALATION_TO_EMAIL]):
+        logger.warning(
+            "SMTP not fully configured — skipping email. "
+            "Set SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, ESCALATION_TO_EMAIL in .env"
+        )
+        return False
+
+    msg = MIMEMultipart()
+    msg["From"] = str(SMTP_USER)
+    msg["To"] = str(ESCALATION_TO_EMAIL)
+    msg["Subject"] = subject
+    msg.attach(MIMEText(body, "plain", "utf-8"))
+
+    try:
+        with smtplib.SMTP(str(SMTP_HOST), int(SMTP_PORT), timeout=30) as server:  # type: ignore[arg-type]
+            server.starttls()
+            server.login(str(SMTP_USER), str(SMTP_PASSWORD))
+            server.send_message(msg)
+        return True
+    except Exception as e:
+        logger.error(f"Failed to send email '{subject[:60]}': {e}")
+        return False
+
+
 def send_escalation_email(entry: dict) -> bool:
     """
     Send an email alert for a high-signal entry.
@@ -61,58 +93,89 @@ def send_escalation_email(entry: dict) -> bool:
         Does NOT raise exceptions — failures are logged and returned
         as False. Email failures should never crash the pipeline.
     """
-    if not all([SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, ESCALATION_TO_EMAIL]):
-        logger.warning(
-            "SMTP not fully configured — skipping escalation email. "
-            "Set SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, ESCALATION_TO_EMAIL in .env"
-        )
-        return False
-
-    smtp_port = int(SMTP_PORT)  # type: ignore[arg-type]
-
-    subject = f"🔴 HIGH SIGNAL: {entry.get('title', 'Unknown')[:80]}"
-    body = _build_email_body(entry, TOPIC)
-
-    msg = MIMEMultipart()
-    msg["From"] = str(SMTP_USER)
-    msg["To"] = str(ESCALATION_TO_EMAIL)
-    msg["Subject"] = subject
-    msg.attach(MIMEText(body, "plain", "utf-8"))
-
-    try:
-        with smtplib.SMTP(str(SMTP_HOST), smtp_port, timeout=30) as server:
-            server.starttls()
-            server.login(str(SMTP_USER), str(SMTP_PASSWORD))
-            server.send_message(msg)
+    title = " ".join(str(entry.get("title") or "Unknown").split())
+    subject = f"🔴 HIGH SIGNAL: {title[:80]}"
+    if send_plain_email(subject, _build_email_body(entry, TOPIC)):
         logger.info(f"Escalation email sent: {entry.get('title', 'Unknown')[:50]}")
         return True
-    except Exception as e:
-        logger.error(f"Failed to send escalation email '{entry.get('title', 'Unknown')[:50]}': {e}")
-        return False
+    return False
+
+
+SAME_STORY_TITLE_SIMILARITY = 0.75
+
+
+def _specific_entities(entry: dict) -> set:
+    return specific_keys(entry.get("key_entities"))
+
+
+def _same_story(a: dict, b: dict) -> bool:
+    """
+    Same category and a shared specific entity, or titles at least 75% similar.
+    (Two different China export-control stories scored 61%, two copies of
+    one Path Robotics story 88%.)
+    """
+    if a.get("category") == b.get("category") and _specific_entities(a) & _specific_entities(b):
+        return True
+    ta, tb = str(a.get("title", "")).lower(), str(b.get("title", "")).lower()
+    return bool(ta and tb) and difflib.SequenceMatcher(None, ta, tb).ratio() >= SAME_STORY_TITLE_SIMILARITY
+
+
+def group_same_story(entries: list) -> list:
+    """
+    Group alerts that report the same story (e.g. one launch covered by
+    three sites). Returns lists of entries, the highest-confidence first.
+    Grouping is transitive: if A matches B and B matches C, all three go
+    together.
+    """
+    parent = list(range(len(entries)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(len(entries)):
+        for j in range(i + 1, len(entries)):
+            if _same_story(entries[i], entries[j]):
+                parent[find(i)] = find(j)
+
+    groups: dict = {}
+    for i, entry in enumerate(entries):
+        groups.setdefault(find(i), []).append(entry)
+    ordered = [sorted(g, key=lambda e: -(e.get("confidence_score") or 0)) for g in groups.values()]
+    return sorted(ordered, key=lambda g: entries.index(g[0]))
+
+
+def _send_group_email(group: list) -> bool:
+    primary, others = group[0], group[1:]
+    title = " ".join(str(primary.get("title") or "Unknown").split())
+    subject = f"🔴 HIGH SIGNAL: {title[:80]}"
+    body = _build_email_body(primary, TOPIC)
+    if others:
+        subject += f" (+{len(others)} more source{'s' if len(others) > 1 else ''})"
+        lines = [f"- {' '.join(str(e.get('title', '')).split())[:120]} — {e.get('source_name', '')}\n  {e.get('url', '')}" for e in others]
+        body += "\nAlso reported by:\n" + "\n".join(lines) + "\n"
+    if send_plain_email(subject, body):
+        logger.info(f"Escalation email sent: {title[:50]}" + (f" (+{len(others)} sources)" if others else ""))
+        return True
+    return False
 
 
 def check_and_escalate(entries_with_analyses: list) -> int:
     """
-    Check a list of analyzed entries and send escalation emails
-    for any with Signal Level = "High".
-
-    Args:
-        entries_with_analyses: List of dicts, each with both the
-            queue entry data and the OpenAI analysis merged together.
-            Must have at least: "title", "signal_level", "one_line_summary",
-            "why_it_matters", "url", "category", "confidence_score"
+    Send one email per High-signal story. Articles in the same batch that
+    report the same story are grouped into a single email listing every
+    source.
 
     Returns:
         Number of escalation emails sent successfully.
     """
     high_signal = [e for e in entries_with_analyses if e.get("signal_level") == "High"]
-    logger.info(f"Found {len(high_signal)} high-signal entries")
+    groups = group_same_story(high_signal)
+    logger.info(f"Found {len(high_signal)} high-signal entries in {len(groups)} stories")
 
-    sent = 0
-    for entry in high_signal:
-        if send_escalation_email(entry):
-            sent += 1
-
+    sent = sum(1 for group in groups if _send_group_email(group))
     logger.info(f"Sent {sent} escalation emails")
     return sent
 

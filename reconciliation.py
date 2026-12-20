@@ -9,6 +9,7 @@ from datetime import datetime, timezone, timedelta
 from typing import List
 
 from notion_client import (
+    get_database_property_types,
     query_database,
     parse_page_properties,
     create_page,
@@ -19,8 +20,11 @@ from notion_client import (
 )
 from config import get_database_id, TOPIC
 from openai_client import analyze_articles_batched
-from parallel_client import _normalize_url
+from parallel_client import _normalize_url, clean_title
 from escalation import check_and_escalate
+from topic_tags import clean_topic_tags
+from entities import EntityIndex, RELATION_PROPERTY, entity_names
+from config import load_database_ids
 from logger import setup_logger
 
 logger = setup_logger("reconciliation")
@@ -31,6 +35,58 @@ IST = timezone(timedelta(hours=5, minutes=30))
 def _sanitize_multi_select(values: List[str]) -> List[str]:
     """Remove commas from multi-select option names (Notion doesn't allow commas in select options)."""
     return [v.replace(",", "") for v in values]
+
+
+# Key Entities and Topic Tags were open-ended Notion multi-selects. Every new
+# name became a permanent select option until the Main KB schema hit Notion's
+# size limit ("database schema has exceeded the maximum size"), after which
+# any page adding a new option was rejected.
+# - Key Entities is now a Text property (comma-separated names).
+# - Topic Tags stays a multi-select but only takes tags from the fixed list
+#   in topic_tags.py, so it never gains new options.
+# The pipeline reads each property's type at the start of a run and writes
+# to match.
+LIST_TEXT_PROPERTIES = ("Key Entities", "Topic Tags")
+
+
+def _names_to_text(names: List[str]) -> str:
+    """
+    Join names as comma-separated text, matching how Notion converts a
+    multi-select to text ("A,B"). Commas are stripped from each name first
+    so the text splits back cleanly. Duplicates are dropped
+    case-insensitively, keeping the first spelling.
+    """
+    return ",".join(_dedupe_names(names))
+
+
+def _dedupe_names(names: List[str]) -> List[str]:
+    seen = set()
+    result = []
+    for name in _sanitize_multi_select(names):
+        name = name.strip()
+        if name and name.lower() not in seen:
+            seen.add(name.lower())
+            result.append(name)
+    return result
+
+
+def _names_from_property(value) -> List[str]:
+    """Read a list property back as names, whether stored as text or as tags."""
+    if isinstance(value, list):
+        return [str(v) for v in value]
+    if not value:
+        return []
+    return [part.strip() for part in str(value).split(",") if part.strip()]
+
+
+def _list_property_value(names: List[str], prop_type: str, prop_name: str = "") -> dict:
+    """Build the Notion value for a list of names in a text or multi-select property."""
+    if prop_name == "Topic Tags":
+        # Only approved tags, so the multi-select never gains new options.
+        names = clean_topic_tags(names)
+    if prop_type == "multi_select":
+        return {"multi_select": [{"name": n} for n in _dedupe_names(names)]}
+    return {"rich_text": _format_rich_text(_names_to_text(names))}
 
 
 def _infer_source_type(source_name: str) -> str:
@@ -103,6 +159,17 @@ def run_reconciliation() -> dict:
     iq_id = get_database_id("ingestion_queue")
     main_kb_id = get_database_id("main_kb")
 
+    property_types = get_database_property_types(main_kb_id)
+    list_types = {name: property_types.get(name, "rich_text") for name in LIST_TEXT_PROPERTIES}
+    logger.info(f"Main KB list property types: {list_types}")
+
+    # Link articles to the Entities database once it exists (set up by
+    # migrate_entities.py); until then only the Key Entities text is written.
+    entity_index = None
+    entities_db_id = load_database_ids().get("entities")
+    if entities_db_id and property_types.get(RELATION_PROPERTY) == "relation":
+        entity_index = EntityIndex(entities_db_id)
+
     # Step 1: Read Ingestion Queue
     raw_pages = query_database(iq_id)
     parsed_entries = [parse_page_properties(p) for p in raw_pages]
@@ -133,12 +200,15 @@ def run_reconciliation() -> dict:
 
     # Step 3: Analyze with OpenAI
     analyses = analyze_articles_batched(articles_for_ai, TOPIC)
-    logger.info(f"OpenAI returned {len(analyses)} analyses for {len(articles_for_ai)} articles")
+    analyzed_count = sum(1 for a in analyses if a is not None)
+    logger.info(f"OpenAI returned {analyzed_count} analyses for {len(articles_for_ai)} articles")
 
-    # Step 4: Match analyses to queue entries by index
+    # Step 4: Pair analyses with queue entries. analyze_articles_batched
+    # returns one slot per article (None where analysis failed), already
+    # matched on article number, so position i belongs to entry i.
     paired = []
     for i, entry in enumerate(parsed_entries):
-        if i < len(analyses):
+        if i < len(analyses) and analyses[i] is not None:
             paired.append((entry, analyses[i]))
         else:
             logger.warning(f"No analysis for entry {i} ({entry.get('Title', 'unknown')}) — skipping")
@@ -206,10 +276,19 @@ def run_reconciliation() -> dict:
                         "rich_text": [{"type": "text", "text": {"content": updated_log}}]
                     }
 
-                merged_entities = list(set(existing_entry.get("Key Entities", []) + _sanitize_multi_select(analysis.get("key_entities", []))))
-                merged_tags = list(set(existing_entry.get("Topic Tags", []) + _sanitize_multi_select(analysis.get("topic_tags", []))))
-                update_props["Key Entities"] = {"multi_select": [{"name": e} for e in merged_entities]}
-                update_props["Topic Tags"] = {"multi_select": [{"name": t} for t in merged_tags]}
+                new_names = {
+                    "Key Entities": entity_names(analysis.get("key_entities")),
+                    "Topic Tags": analysis.get("topic_tags", []),
+                }
+                for prop_name, names in new_names.items():
+                    merged = _names_from_property(existing_entry.get(prop_name)) + names
+                    update_props[prop_name] = _list_property_value(merged, list_types[prop_name], prop_name)
+                if entity_index:
+                    linked = list(existing_entry.get(RELATION_PROPERTY) or [])
+                    for pid in entity_index.ids_for(analysis.get("key_entities")):
+                        if pid not in linked:
+                            linked.append(pid)
+                    update_props[RELATION_PROPERTY] = {"relation": [{"id": pid} for pid in linked[:100]]}
 
                 update_page(existing_id, update_props)
                 time.sleep(0.35)
@@ -220,7 +299,7 @@ def run_reconciliation() -> dict:
                 # --- Create new entry in Main KB ---
                 discovered = entry.get("Discovered Date") or datetime.now(IST).isoformat()
                 props = build_page_properties(
-                    title=entry.get("Title") or analysis.get("title", "Untitled"),
+                    title=clean_title(entry.get("Title") or analysis.get("title")) or "Untitled",
                     url=url or None,
                     rich_text_fields={
                         "Source Name": entry.get("Source Name", ""),
@@ -239,8 +318,6 @@ def run_reconciliation() -> dict:
                         "Dedup Status": "New",
                     },
                     multi_select_fields={
-                        "Key Entities": _sanitize_multi_select(analysis.get("key_entities", [])),
-                        "Topic Tags": _sanitize_multi_select(analysis.get("topic_tags", [])),
                         "Framework Mapping": _sanitize_multi_select(analysis.get("framework_mapping", [])),
                     },
                     date_fields={
@@ -257,6 +334,10 @@ def run_reconciliation() -> dict:
                         "Extract Content": False,
                     },
                 )
+                props["Key Entities"] = _list_property_value(entity_names(analysis.get("key_entities")), list_types["Key Entities"])
+                if entity_index:
+                    props[RELATION_PROPERTY] = {"relation": [{"id": pid} for pid in entity_index.ids_for(analysis.get("key_entities"))]}
+                props["Topic Tags"] = _list_property_value(analysis.get("topic_tags", []), list_types["Topic Tags"], "Topic Tags")
                 create_page(main_kb_id, props)
                 time.sleep(0.35)
                 new_entries += 1
@@ -272,6 +353,7 @@ def run_reconciliation() -> dict:
     for queue_entry, analysis in paired:
         if queue_entry.get("id") in successfully_processed_ids and analysis is not None:
             merged = {**analysis}
+            merged["title"] = clean_title(queue_entry.get("Title") or analysis.get("title"))
             merged["url"] = queue_entry.get("URL", "")
             merged["source_name"] = queue_entry.get("Source Name", "")
             merged["publish_date"] = queue_entry.get("Published Date")
@@ -294,7 +376,7 @@ def run_reconciliation() -> dict:
     # Step 8: Log summary and return
     summary = {
         "queue_entries": len(parsed_entries),
-        "analyzed": len(analyses),
+        "analyzed": analyzed_count,
         "new_entries": new_entries,
         "updated_entries": updated_entries,
         "archived_from_queue": archived_from_queue,

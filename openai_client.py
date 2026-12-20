@@ -5,8 +5,9 @@ and Stage 3 (curation/brief generation).
 """
 
 import json
+import re
 import time
-from typing import List, Dict
+from typing import List, Dict, Optional
 
 import openai
 from openai import OpenAI
@@ -14,6 +15,8 @@ from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_excep
 
 from config import TOPIC
 from logger import setup_logger
+from topic_tags import TOPIC_TAGS, MAX_TAGS_PER_ARTICLE
+from entities import ENTITY_TYPES
 
 logger = setup_logger("openai_client")
 
@@ -109,18 +112,79 @@ For each article, you must determine:
 3. Signal level (High / Medium / Low)
 4. Confidence score (0.0 to 1.0)
 5. Category (one of: Competitor Move, Policy Change, Research, Funding, Partnership, Discourse, Other)
-6. Key entities (companies, people, technologies, countries mentioned)
-7. Topic tags (sub-topics this article relates to)
+6. Key entities: the specific companies, people, universities or labs, government bodies and named products the article is about, each with its type. Use each entity's common full name (e.g. "Nvidia", not "NVIDIA Corp."). Leave out countries, regions and generic terms such as "AI" or "robotics"; regions go in topic tags.
+7. Topic tags: 1 to {max_tags} tags from the allowed list below, most relevant first. Use only these exact tags; include a region tag when the article is clearly about one region.
+   Allowed topic tags: {allowed_tags}
 8. Framework mapping (which strategic frameworks this is relevant to, from: Four Schools, GTM, Tech Stack, Taxonomy, Policy, Academic, Industry Vertical)
 9. Half-life class (how quickly this information decays: Policy, Research, Funding, Partnership, Discourse)
+10. Article type: news (reports a specific new event), commentary (opinion, analysis, explainer), roundup (newsletter, weekly digest, list of several events), report (market or industry report, forecast, survey), research (paper or preprint), event (conference, expo, workshop), directory (tracker, database, index or listing page), or other
+11. High criterion: which High-signal rule the article meets (funding_50m_plus, government_action, major_entrant, breakthrough, strategic_priority), or none
+12. Funding amount: the size in millions of US dollars of the funding round or acquisition the article reports (convert other currencies approximately), or 0 if it reports none
 
 Be precise. Be concise. Do not invent information not present in the article excerpt.
-Signal Level guidelines:
-- High: Major funding round, significant policy change, breakthrough research, major partnership, or something that demands immediate attention
-- Medium: Noteworthy development that adds to the knowledge base but doesn't require immediate action
-- Low: Tangentially relevant, minor update, or low-impact discourse
+Signal Level guidelines. High is rare: aim for no more than about 1 in 10 articles. When unsure between High and Medium, choose Medium.
+- High requires article type "news" (or "research" with criterion "breakthrough") and a high criterion other than "none". The pipeline downgrades any other High to Medium automatically.
+- High: only when the article reports something new (published within the last 7 days) and at least one of these applies:
+  - A funding round or acquisition of $50M or more in Physical AI or robotics
+  - A new or materially changed regulation, export control or government programme, actually announced or enacted by a government (not commentary about one)
+  - A major company entering, exiting or substantially repositioning in Physical AI (a new unit, a flagship product, a large deployment)
+  - A genuine technical breakthrough from a leading lab or company, with concrete evidence (not a routine paper)
+  - A development that directly affects an entity or priority named in the strategic context
+- Never High: commentary, opinion, explainers, market reports and forecasts, roundups, newsletters, trackers, lists and directory pages, routine research papers, events and conferences, funding below $50M, and anything older than 14 days.
+- Medium: noteworthy developments that add to the knowledge base but need no immediate action.
+- Low: tangentially relevant, minor updates, or low-impact discourse.
 
-Recency matters. Recent developments (published within the last 7 days) are inherently more actionable than older content. When two articles have similar strategic importance, the more recent one should receive a higher signal level. Articles older than 14 days should rarely receive "High" unless they represent a major, ongoing development."""
+Recency matters. When two articles have similar strategic importance, the more recent one should receive the higher signal level.""".replace(
+    "{max_tags}", str(MAX_TAGS_PER_ARTICLE)
+).replace("{allowed_tags}", "; ".join(TOPIC_TAGS))
+
+
+ARTICLE_TYPES = ["news", "commentary", "roundup", "report", "research", "event", "directory", "other"]
+HIGH_CRITERIA = ["funding_50m_plus", "government_action", "major_entrant", "breakthrough", "strategic_priority", "none"]
+
+
+# Titles of pages that collect several items (trackers, digests, weekly
+# funding lists). The model kept labelling these "news"; matching the
+# title is more reliable than its self-reported article_type.
+NOT_NEWS_TITLE_PATTERNS = re.compile(
+    r"\btrackers?\b|round-?ups?\b|\bdigest\b|\bnewsletter\b|daily brief|"
+    r"\bweekly\b|\b(this|last) week\b|\bweek \d+ of\b|funding (watch|rounds|news)|"
+    r"\bwho just raised\b|^articles for\b|\+\s?\d+ more\b|\bevery .{0,30}\bround\b|"
+    r"\b(rounds|deals|startups|companies) (of|in) (the last|20\d\d)\b|\bradar\b|"
+    r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.? \d{1,2}\s*[–—-]\s*\d{1,2}\b",
+    re.IGNORECASE,
+)
+MIN_HIGH_FUNDING_USD_MILLIONS = 50
+
+
+def enforce_signal_rules(analysis: Dict, title: str = "") -> Dict:
+    """
+    Downgrade High to Medium unless all of these hold:
+    - the article is news (or research with criterion "breakthrough")
+    - it names a High criterion
+    - its title does not look like a tracker, digest or weekly roundup
+    - a "funding_50m_plus" claim comes with a reported amount of $50M+
+    The model was told these rules but applied them loosely. Sets
+    "signal_downgraded" with the reason when it acts.
+    """
+    if analysis.get("signal_level") != "High":
+        return analysis
+    article_type = analysis.get("article_type")
+    criterion = analysis.get("high_criterion", "none")
+    title = title or analysis.get("title", "")
+    reason = None
+    if criterion == "none":
+        reason = "no High criterion"
+    elif not (article_type == "news" or (article_type == "research" and criterion == "breakthrough")):
+        reason = f"article type {article_type}"
+    elif NOT_NEWS_TITLE_PATTERNS.search(" ".join(str(title).split())):
+        reason = "title looks like a tracker or roundup"
+    elif criterion == "funding_50m_plus" and (analysis.get("funding_amount_usd_millions") or 0) < MIN_HIGH_FUNDING_USD_MILLIONS:
+        reason = f"funding ${analysis.get('funding_amount_usd_millions') or 0:g}M is below ${MIN_HIGH_FUNDING_USD_MILLIONS}M"
+    if reason:
+        analysis["signal_level"] = "Medium"
+        analysis["signal_downgraded"] = f"High -> Medium: {reason}"
+    return analysis
 
 
 RESPONSE_SCHEMA = {
@@ -131,18 +195,33 @@ RESPONSE_SCHEMA = {
             "items": {
                 "type": "object",
                 "properties": {
+                    "article_number": {"type": "integer"},
                     "title": {"type": "string"},
                     "one_line_summary": {"type": "string"},
                     "why_it_matters": {"type": "string"},
                     "signal_level": {"type": "string", "enum": ["High", "Medium", "Low"]},
                     "confidence_score": {"type": "number"},
                     "category": {"type": "string", "enum": ["Competitor Move", "Policy Change", "Research", "Funding", "Partnership", "Discourse", "Other"]},
-                    "key_entities": {"type": "array", "items": {"type": "string"}},
-                    "topic_tags": {"type": "array", "items": {"type": "string"}},
+                    "key_entities": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "type": {"type": "string", "enum": ENTITY_TYPES},
+                            },
+                            "required": ["name", "type"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    "topic_tags": {"type": "array", "items": {"type": "string", "enum": TOPIC_TAGS}},
                     "framework_mapping": {"type": "array", "items": {"type": "string"}},
-                    "half_life_class": {"type": "string", "enum": ["Policy", "Research", "Funding", "Partnership", "Discourse"]}
+                    "half_life_class": {"type": "string", "enum": ["Policy", "Research", "Funding", "Partnership", "Discourse"]},
+                    "article_type": {"type": "string", "enum": ARTICLE_TYPES},
+                    "high_criterion": {"type": "string", "enum": HIGH_CRITERIA},
+                    "funding_amount_usd_millions": {"type": "number"}
                 },
-                "required": ["title", "one_line_summary", "why_it_matters", "signal_level", "confidence_score", "category", "key_entities", "topic_tags", "framework_mapping", "half_life_class"],
+                "required": ["article_number", "title", "one_line_summary", "why_it_matters", "signal_level", "confidence_score", "category", "key_entities", "topic_tags", "framework_mapping", "half_life_class", "article_type", "high_criterion", "funding_amount_usd_millions"],
                 "additionalProperties": False
             }
         }
@@ -157,7 +236,8 @@ def _build_user_prompt(articles: List[Dict], topic: str) -> str:
     lines = [f"Topic: {topic}\n"]
     lines.append(f"Analyze the following {len(articles)} articles. "
                  f"Return a JSON object with an \"articles\" array containing "
-                 f"one analysis object per article, in the same order as provided.\n")
+                 f"one analysis object per article. Set \"article_number\" to the "
+                 f"number shown in that article's \"Article N:\" header.\n")
     lines.append("Articles:")
     
     for i, article in enumerate(articles, 1):
@@ -196,8 +276,9 @@ def analyze_articles(articles: List[Dict], topic: str) -> List[Dict]:
         topic: The monitoring topic (e.g., "Physical AI")
     
     Returns:
-        List of analysis dicts, one per article, in the same order.
-        Each dict has fields defined in the response schema.
+        List the same length as articles. Position i holds the analysis
+        for articles[i] (fields from the response schema), or None if the
+        model returned no usable analysis for it.
     
     Raises:
         Exception: If the API call fails or returns invalid JSON.
@@ -250,15 +331,50 @@ def analyze_articles(articles: List[Dict], topic: str) -> List[Dict]:
         logger.warning(f"Non-stop finish_reason: {finish_reason}")
     
     articles_result = result.get("articles", [])
-    if len(articles_result) != len(articles):
-        logger.warning(f"Article count mismatch: sent {len(articles)}, got {len(articles_result)}")
-    
+    aligned = _align_by_article_number(articles_result, len(articles))
+    aligned = [
+        enforce_signal_rules(a, articles[i].get("title", "")) if a is not None else None
+        for i, a in enumerate(aligned)
+    ]
+
     usage = response.usage
     if usage is not None:
-        logger.info(f"analyze_articles: analyzed {len(articles_result)} articles, "
+        matched = sum(1 for a in aligned if a is not None)
+        logger.info(f"analyze_articles: matched {matched}/{len(articles)} articles, "
                     f"prompt_tokens={usage.prompt_tokens}, completion_tokens={usage.completion_tokens}")
-    
-    return articles_result
+
+    return aligned
+
+
+def _align_by_article_number(results: List[Dict], expected: int) -> List[Optional[Dict]]:
+    """
+    Place each analysis at the position of the article it names.
+
+    The model echoes the 1-based "article_number" it was given. Results are
+    matched on that number, never on their position in the response, so a
+    dropped or reordered result cannot shift analyses onto the wrong article.
+    Missing, duplicate or out-of-range numbers leave None at that position;
+    reconciliation skips those entries and keeps them in the queue for retry.
+    """
+    aligned: List[Optional[Dict]] = [None] * expected
+    seen = set()
+    for item in results:
+        num = item.get("article_number")
+        if not isinstance(num, int) or not 1 <= num <= expected:
+            logger.warning(f"Dropping analysis with invalid article_number: {num!r}")
+            continue
+        if num in seen:
+            logger.warning(f"Duplicate analysis for article {num}; leaving it unmatched")
+            aligned[num - 1] = None
+            continue
+        seen.add(num)
+        analysis = {k: v for k, v in item.items() if k != "article_number"}
+        aligned[num - 1] = analysis
+
+    missing = expected - sum(1 for a in aligned if a is not None)
+    if missing:
+        logger.warning(f"{missing}/{expected} articles have no matched analysis; they stay in the queue")
+    return aligned
 
 
 def analyze_articles_batched(
@@ -277,7 +393,8 @@ def analyze_articles_batched(
         batch_size: Max articles per API call (default 10)
     
     Returns:
-        Combined list of analyses, in the same order as input articles.
+        List the same length as articles. Position i holds the analysis for
+        articles[i], or None if that article could not be analyzed.
     """
     all_analyses = []
     total_batches = (len(articles) + batch_size - 1) // batch_size
@@ -289,14 +406,17 @@ def analyze_articles_batched(
         
         try:
             analyses = analyze_articles(batch, topic)
-            all_analyses.extend(analyses)
         except Exception as e:
             logger.error(f"Batch {batch_num} failed: {e}")
+            analyses = [None] * len(batch)
+        # One slot per input article, so later batches never shift position.
+        all_analyses.extend(analyses)
         
         if i + batch_size < len(articles):
             time.sleep(1)
     
-    logger.info(f"analyze_articles_batched: completed {len(all_analyses)}/{len(articles)} analyses")
+    completed = sum(1 for a in all_analyses if a is not None)
+    logger.info(f"analyze_articles_batched: completed {completed}/{len(articles)} analyses")
     return all_analyses
 
 

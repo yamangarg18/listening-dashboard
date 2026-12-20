@@ -58,9 +58,8 @@ def run_search_cycle(cycle_number: int) -> dict:
     except Exception as e:
         logger.error(f"Stage 1 (Ingestion) failed: {e}")
         result["error"] = f"Ingestion failed: {e}"
+        result["status"] = "failed"
         logger.info(f"Skipping Stage 2 — nothing to reconcile")
-        duration = time.time() - start_time
-        log_pipeline_run(f"Cycle {cycle_number}", result, duration)
         return result
 
     # Stage 2: Reconciliation (includes escalation)
@@ -74,15 +73,18 @@ def run_search_cycle(cycle_number: int) -> dict:
     except Exception as e:
         logger.error(f"Stage 2 (Reconciliation) failed: {e}")
         result["error"] = f"Reconciliation failed: {e}"
+        result["status"] = "failed"
         logger.info(f"Queue entries preserved for next cycle")
-        duration = time.time() - start_time
-        log_pipeline_run(f"Cycle {cycle_number}", result, duration)
         return result
 
-    result["success"] = True
+    from run_health import classify_cycle, SUCCESS
+    status, problems = classify_cycle(result)
+    result["status"] = status
+    result["problems"] = problems
+    result["success"] = status == SUCCESS
 
     logger.info(f"{'='*60}")
-    logger.info(f"SEARCH CYCLE {cycle_number} COMPLETE")
+    logger.info(f"SEARCH CYCLE {cycle_number} COMPLETE ({status.upper()}, {len(problems)} problems)")
     logger.info(f"{'='*60}")
 
     return result
@@ -91,7 +93,10 @@ def run_search_cycle(cycle_number: int) -> dict:
 def _print_cycle_summary(summary: dict):
     """Print a formatted summary of a completed cycle."""
     print(f"\n{'='*60}")
-    print(f"CYCLE {summary['cycle']} — {'SUCCESS' if summary['success'] else 'FAILED'}")
+    status = summary.get("status") or ("success" if summary["success"] else "failed")
+    problems = summary.get("problems") or []
+    label = {"success": "SUCCESS", "partial": f"COMPLETED WITH {len(problems)} ERRORS", "failed": "FAILED"}[status]
+    print(f"CYCLE {summary['cycle']} — {label}")
     print(f"{'='*60}")
 
     if summary["ingestion"]:
@@ -114,6 +119,10 @@ def _print_cycle_summary(summary: dict):
 
     if summary["error"]:
         print(f"\nError: {summary['error']}")
+    elif problems:
+        print(f"\nFirst errors:")
+        for p in problems[:5]:
+            print(f"  - {p[:160]}")
 
     print(f"{'='*60}")
 
@@ -262,7 +271,9 @@ def main():
                 logger.error(f"Invalid cycle number: {cycle}. Must be 1, 2, 3, or 4.")
                 return
 
+            start_time = time.time()
             summary = run_search_cycle(cycle)
+            log_pipeline_run(f"Cycle {cycle}", summary, time.time() - start_time)
             _print_cycle_summary(summary)
         except ValueError:
             logger.error(f"Invalid argument: {sys.argv[1]}. Pass a cycle number (1-4), 'brief', 'extract', 'health', or 'start'.")

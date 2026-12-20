@@ -6,3 +6,8 @@ database_ids.json
 state.json
 *.log
 logs/
+
+# Local backups and secrets copies (never commit)
+.env.*
+!.env.example
+*.backup.json
